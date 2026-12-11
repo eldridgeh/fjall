@@ -11,7 +11,7 @@ mod write_delay;
 mod test;
 
 use crate::{
-    file::{KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
+    file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
     flush::Task as FlushTask,
     ingestion::Ingestion,
     locked_file::LockedFileGuard,
@@ -26,8 +26,11 @@ use options::CreateOptions;
 use std::{
     ops::RangeBounds,
     path::Path,
-    sync::{atomic::AtomicBool, Arc, MutexGuard},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, MutexGuard,
+    },
+    time::{Duration, Instant},
 };
 use write_delay::perform_write_stall;
 
@@ -331,11 +334,8 @@ impl Keyspace {
     ) -> crate::Result<Self> {
         log::debug!("Creating keyspace {name:?}->{keyspace_id}");
 
-        let base_folder = db
-            .config
-            .path
-            .join(KEYSPACES_FOLDER)
-            .join(keyspace_id.to_string());
+        let keyspaces_folder = db.config.path.join(KEYSPACES_FOLDER);
+        let base_folder = keyspaces_folder.join(keyspace_id.to_string());
 
         std::fs::create_dir_all(&base_folder)?;
 
@@ -349,6 +349,8 @@ impl Keyspace {
 
         let base_config = apply_to_base_config(base_config, &config);
         let tree = base_config.open()?;
+
+        fsync_directory(&keyspaces_folder)?;
 
         Ok(Self(Arc::new(KeyspaceInner {
             supervisor: db.supervisor.clone(),
@@ -717,6 +719,9 @@ impl Keyspace {
             while self.tree.sealed_memtable_count() > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+
+            // A flush removes the sealed memtable before it frees its write buffer bytes.
+            self.supervisor.flush_manager.wait_for_running();
         }
         Ok(())
     }
@@ -842,7 +847,20 @@ impl Keyspace {
     }
 
     fn check_write_halt(&self) {
+        let mut next_attempt = Instant::now();
         while self.tree.l0_run_count() >= 30 {
+            if Instant::now() >= next_attempt {
+                // A worker may finish the last queued pass at the write-halt
+                // threshold without lowering L0. Keep one compaction pending.
+                if self.worker_messager.is_empty()
+                    && self.stats.active_compaction_count.load(Ordering::Relaxed) == 0
+                {
+                    self.worker_messager
+                        .try_send(WorkerMessage::Compact(self.clone()))
+                        .ok();
+                }
+                next_attempt = Instant::now() + Duration::from_millis(250);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

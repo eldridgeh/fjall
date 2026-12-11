@@ -1,2 +1,8 @@
 [profile.default]
 slow-timeout = { period = "5s", terminate-after = 3 }
+
+# The #336 churn test creates and deletes 300 keyspaces: 1.6-4.3 s on Linux and 9.3 s on
+# macOS in CI, past the default 15 s limit on Windows, where file creation is slower.
+[[profile.default.overrides]]
+filter = 'test(=meta_keyspace::tests::meta_keyspace_gc_after_keyspace_churn)'
+slow-timeout = { period = "30s", terminate-after = 6 }

@@ -719,6 +719,9 @@ impl Keyspace {
             while self.tree.sealed_memtable_count() > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+
+            // A flush removes the sealed memtable before it frees its write buffer bytes.
+            self.supervisor.flush_manager.wait_for_running();
         }
         Ok(())
     }

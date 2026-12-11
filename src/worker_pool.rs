@@ -183,9 +183,10 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
             keyspace.inner_rotate_memtable(journal_writer, memtable_id)?;
         }
         WorkerMessage::Flush => {
-            let Some(task) = ctx.supervisor.flush_manager.dequeue() else {
+            let Some(dequeued) = ctx.supervisor.flush_manager.dequeue() else {
                 return Ok(false);
             };
+            let task = &dequeued.task;
 
             {
                 log::trace!("acquiring journal lock to maybe rotate journal");
@@ -229,7 +230,7 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
             }
 
             run_flush(
-                &task,
+                task,
                 &ctx.supervisor.write_buffer_size,
                 &ctx.supervisor.snapshot_tracker,
                 &ctx.stats,

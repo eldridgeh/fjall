@@ -154,6 +154,34 @@ impl MetaKeyspace {
         Ok(())
     }
 
+    /// Adds keyspaces with the options of another one, all at once.
+    ///
+    /// Creating many of them takes long, because each one is synced several times. Their folders
+    /// are up to the caller.
+    #[cfg(test)]
+    pub(crate) fn add_copies(
+        &self,
+        of: &Keyspace,
+        ids: impl Iterator<Item = InternalKeyspaceId>,
+    ) -> crate::Result<()> {
+        let mut kvs = vec![];
+        for id in ids {
+            kvs.extend(of.config.encode_kvs(id));
+
+            let mut key = vec![b'n'];
+            key.extend(id.to_be_bytes());
+            kvs.push((key.into(), format!("{}-{id}", of.name).as_bytes().into()));
+        }
+        kvs.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut ingestion = self.inner.ingestion()?;
+        for (key, value) in kvs {
+            ingestion.write(key, value)?;
+        }
+        ingestion.finish()?;
+        Ok(())
+    }
+
     pub(crate) fn remove_keyspace(&self, name: &str) -> crate::Result<()> {
         let mut lock = self.keyspaces.write().expect("lock is poisoned");
 

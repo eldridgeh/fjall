@@ -16,10 +16,24 @@ use std::{
     thread::JoinHandle,
 };
 
+/// Something for a worker to do
+///
+/// The queue has no limit, so sending never waits: not before there are workers, not if all of them
+/// have crashed, and not if a worker sends while the others do too. What is in the queue is limited
+/// by what it is about instead, so it does not grow with the number of writes, and nothing has to be
+/// dropped. Only the functions named here send them.
 pub enum WorkerMessage {
+    /// There is a task for the flush manager: one for each time that a memtable was sealed, see
+    /// `Keyspace::request_flush`
     Flush,
+
+    /// At most one for each worker and keyspace, see `Keyspace::request_compaction`
     Compact(Keyspace),
+
+    /// Sent until all workers are gone, when the database is dropped
     Close,
+
+    /// At most one for each active memtable, see `Keyspace::request_rotation`
     RotateMemtable(Keyspace, MemtableId),
 }
 
@@ -49,7 +63,7 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     pub fn prepare() -> Self {
-        let (sender, rx) = flume::bounded(1_000);
+        let (sender, rx) = flume::unbounded();
 
         Self {
             thread_handles: Mutex::default(),
@@ -239,9 +253,7 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
             )?;
 
             for _ in 0..ctx.pool_size {
-                ctx.sender
-                    .try_send(WorkerMessage::Compact(task.keyspace.clone()))
-                    .ok();
+                task.keyspace.request_compaction();
             }
 
             ctx.supervisor
@@ -253,10 +265,12 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
         WorkerMessage::Compact(keyspace) => {
             // NOTE: Let one worker prioritize flushing if there are pending flushes
             if ctx.pool_size > 1 && ctx.worker_id == 0 {
-                ctx.sender.try_send(WorkerMessage::Compact(keyspace)).ok();
+                ctx.sender.send(WorkerMessage::Compact(keyspace)).ok();
                 return Ok(false);
             }
 
+            // Before it starts, so that what changes from now on can ask for another one
+            keyspace.compaction_started();
             run_compaction(&keyspace, &ctx.supervisor.snapshot_tracker, &ctx.stats)?;
         }
     }

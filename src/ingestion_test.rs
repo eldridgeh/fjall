@@ -93,49 +93,6 @@ fn flush_in_ingestion_fails() -> crate::Result<()> {
     assert_keeps_all(folder.path(), &db, &keyspace, &["before"])
 }
 
-/// If there is no room to tell the workers, they can still go on and make some.
-#[test]
-fn failed_ingestion_does_not_wait_with_the_journal() -> crate::Result<()> {
-    use crate::worker_pool::WorkerMessage;
-    use std::{sync::mpsc, time::Duration};
-
-    let folder = tempfile::tempdir()?;
-    let (db, keyspace) = open(&folder.path().join("db"))?;
-    keyspace.insert("before", "value")?;
-    while db.worker_pool.sender.try_send(WorkerMessage::Flush).is_ok() {}
-
-    std::thread::scope(|scope| -> crate::Result<()> {
-        let failed = scope.spawn(|| -> crate::Result<bool> {
-            let mut ingestion = keyspace.start_ingestion()?;
-            ingestion.write("ingested", "value")?;
-            let tables = keyspace.path().join("tables");
-            block(tables.join((highest(&tables, "") + 1).to_string()))?;
-            Ok(ingestion.finish().is_err())
-        });
-
-        // It asks for the flush, and waits until the workers have room
-        let mut tries = 0;
-        while db.supervisor.flush_manager.len() == 0 && tries < 1_000 {
-            std::thread::sleep(Duration::from_millis(10));
-            tries += 1;
-        }
-
-        let (sender, receiver) = mpsc::channel();
-        let journal = &db.supervisor.journal;
-        scope.spawn(move || {
-            drop(journal.get_writer());
-            sender.send(()).ok();
-        });
-        let was_free = receiver.recv_timeout(Duration::from_secs(10)).is_ok();
-
-        // Lets both threads end, also if the assertion fails
-        db.worker_pool.rx.drain().count();
-        assert!(failed.join().expect("ingestion panicked")?);
-        assert!(was_free, "should not hold the journal lock");
-        Ok(())
-    })
-}
-
 /// The memtables are flushed, but then the ingested table cannot be registered.
 #[test]
 fn ingestion_fails_after_its_flush() -> crate::Result<()> {

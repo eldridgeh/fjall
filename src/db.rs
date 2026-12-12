@@ -74,7 +74,7 @@ impl Drop for DatabaseInner {
             > 0
         {
             let _ = self.worker_pool.rx.drain().count();
-            let _ = self.worker_pool.sender.try_send(WorkerMessage::Close);
+            let _ = self.worker_pool.sender.send(WorkerMessage::Close);
             std::thread::sleep(std::time::Duration::from_micros(10));
         }
 
@@ -850,6 +850,8 @@ impl Database {
 
         db.supervisor.snapshot_tracker.gc();
 
+        // NOTE: The workers start after this, so that nothing is flushed or compacted while it is
+        // recovered. What is sent before that waits in the queue, however much it is.
         for keyspace in db
             .supervisor
             .keyspaces
@@ -863,24 +865,14 @@ impl Database {
                     keyspace.name(),
                 );
 
-                // IMPORTANT: Add task to flush manager, so it can be flushed
-                db.supervisor
-                    .flush_manager
-                    .enqueue(Arc::new(crate::flush::Task {
-                        keyspace: keyspace.clone(),
-                    }));
-
-                keyspace.worker_messager.send(WorkerMessage::Flush).ok();
+                keyspace.request_flush();
             } else if keyspace.tree.l0_run_count() > 0 {
                 log::debug!(
                     "Queuing keyspace {:?} to maybe get compacted because L0 runs > 0",
                     keyspace.name(),
                 );
 
-                keyspace
-                    .worker_messager
-                    .send(WorkerMessage::Compact(keyspace.clone()))
-                    .ok();
+                keyspace.request_compaction();
             }
         }
 

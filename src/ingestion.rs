@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::{worker_pool::WorkerMessage, Keyspace};
+use crate::Keyspace;
 use lsm_tree::{AnyIngestion, UserKey, UserValue};
 
 pub struct Ingestion<'a> {
@@ -74,9 +74,7 @@ impl<'a> Ingestion<'a> {
             &self.keyspace.supervisor.write_buffer_size,
             &self.keyspace.supervisor.snapshot_tracker,
         ) {
-            // The memtables are still sealed, and nothing else may come to flush them. This waits
-            // if there is a lot to do for the workers, and they need the journal.
-            drop(journal_writer);
+            // The memtables are still sealed, and nothing else may come to flush them
             self.keyspace.request_flush();
             return Err(e);
         }
@@ -89,10 +87,7 @@ impl<'a> Ingestion<'a> {
                     .snapshot_tracker
                     .publish_version_upgrades(&self.keyspace.supervisor.seqno);
 
-                self.keyspace
-                    .worker_messager
-                    .try_send(WorkerMessage::Compact(self.keyspace.clone()))
-                    .ok();
+                self.keyspace.request_compaction();
 
                 self.keyspace.supervisor.snapshot_tracker.gc();
             })

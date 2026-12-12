@@ -30,7 +30,8 @@ impl Drop for Dequeued<'_> {
 
 impl FlushManager {
     pub fn new() -> Self {
-        let (tx, rx) = flume::bounded(1_000);
+        // Without a limit, like the queue of the workers: there is one task for each message to flush
+        let (tx, rx) = flume::unbounded();
 
         Self {
             sender: tx,

@@ -29,7 +29,7 @@ use std::{
     ops::RangeBounds,
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, MutexGuard,
     },
     time::{Duration, Instant},
@@ -93,7 +93,10 @@ pub struct KeyspaceInner {
     /// Database-level stats
     pub(crate) stats: Arc<Stats>,
 
-    pub(crate) worker_messager: flume::Sender<WorkerMessage>,
+    worker_messager: flume::Sender<WorkerMessage>,
+
+    /// Compactions that were requested and not started yet
+    pending_compactions: AtomicUsize,
 
     #[expect(unused)]
     lock_file: LockedFileGuard,
@@ -376,6 +379,7 @@ impl Keyspace {
             sealed_memtables: SealedMemtables::default(),
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
+            pending_compactions: AtomicUsize::default(),
             is_deleted: AtomicBool::default(),
             is_poisoned: db.is_poisoned.clone(),
             lock_file: db.lock_file.clone(),
@@ -421,6 +425,7 @@ impl Keyspace {
         Ok(Self(Arc::new(KeyspaceInner {
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
+            pending_compactions: AtomicUsize::default(),
             id: keyspace_id,
             name,
             config,
@@ -916,9 +921,7 @@ impl Keyspace {
                 if self.worker_messager.is_empty()
                     && self.stats.active_compaction_count.load(Ordering::Relaxed) == 0
                 {
-                    self.worker_messager
-                        .try_send(WorkerMessage::Compact(self.clone()))
-                        .ok();
+                    self.request_compaction();
                 }
                 next_attempt = Instant::now() + Duration::from_millis(250);
             }
@@ -962,13 +965,52 @@ impl Keyspace {
         self.worker_messager.send(WorkerMessage::Flush).ok();
     }
 
+    /// Lets a worker compact the keyspace, unless all of them are asked to already.
+    ///
+    /// A compaction looks at the tables when it starts, so one that has not started yet covers
+    /// everything until then.
+    pub(crate) fn request_compaction(&self) {
+        let limit = self.supervisor.db_config.worker_threads.max(1);
+
+        let is_requested = self
+            .pending_compactions
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                (pending < limit).then_some(pending + 1)
+            })
+            .is_ok();
+
+        if is_requested {
+            self.worker_messager
+                .send(WorkerMessage::Compact(self.clone()))
+                .ok();
+        }
+    }
+
+    /// A worker took a request to compact the keyspace.
+    pub(crate) fn compaction_started(&self) {
+        self.pending_compactions.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_compactions(&self) -> usize {
+        self.pending_compactions.load(Ordering::Acquire)
+    }
+
+    /// Lets a worker seal the active memtable, unless one is asked to already.
     pub(crate) fn request_rotation(&self) {
+        // The lock is held so that only one caller finds that it was not requested yet
         let lock = self.tree.get_version_history_lock();
         let latest_version = lock.latest_version();
         let active_memtable = &latest_version.active_memtable;
 
+        // An empty one is not sealed, so it would stay active and never be requested again
+        if active_memtable.is_empty() || active_memtable.is_flagged_for_rotation() {
+            return;
+        }
+        active_memtable.flag_rotated();
+
         self.worker_messager
-            .try_send(WorkerMessage::RotateMemtable(
+            .send(WorkerMessage::RotateMemtable(
                 self.clone(),
                 active_memtable.id(),
             ))

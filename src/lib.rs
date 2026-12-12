@@ -136,6 +136,10 @@ mod test_disk;
 mod tx;
 mod version;
 mod worker_pool;
+
+#[cfg(test)]
+mod worker_queue_test;
+
 mod write_buffer_manager;
 
 pub(crate) type HashMap<K, V> =

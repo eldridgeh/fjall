@@ -1,0 +1,214 @@
+//! Nothing waits for room in the queue of the workers, and what is in it is limited.
+
+use crate::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
+use std::{
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use test_log::test;
+
+/// More than the 1,000 messages that the queues had room for before
+const KEYSPACES: u64 = 1_010;
+
+/// For what takes seconds. If it waits for something that never comes, the test fails.
+const TIME_LIMIT: Duration = Duration::from_secs(300);
+
+/// Runs something on another thread, which is left behind if it does not finish.
+fn with_time_limit<T: Send + 'static>(
+    what: &str,
+    f: impl FnOnce() -> crate::Result<T> + Send + 'static,
+) -> crate::Result<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(f()).ok());
+    receiver
+        .recv_timeout(TIME_LIMIT)
+        .unwrap_or_else(|e| panic!("{what} does not finish: {e}"))
+}
+
+fn open(path: &Path, workers: usize) -> crate::Result<Database> {
+    let path = path.to_path_buf();
+    with_time_limit("opening", move || {
+        Database::builder(path)
+            .worker_threads_unchecked(workers)
+            .open()
+    })
+}
+
+fn keyspaces(db: &Database) -> Vec<Keyspace> {
+    db.supervisor
+        .keyspaces
+        .read()
+        .expect("lock is poisoned")
+        .values()
+        .cloned()
+        .collect()
+}
+
+fn wait_until(what: &str, is_done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_done() {
+        assert!(start.elapsed() < TIME_LIMIT, "{what} does not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Creates one keyspace, and the others as copies of it.
+fn create(path: &Path) -> crate::Result<()> {
+    let db = open(path, 0)?;
+    let first = db.keyspace("first", KeyspaceCreateOptions::default)?;
+    let ids = first.id() + 1..first.id() + KEYSPACES;
+
+    let folder = first.path().parent().expect("should have parent");
+    for id in ids.clone() {
+        let copy = folder.join(id.to_string());
+        std::fs::create_dir_all(copy.join("tables"))?;
+        for name in ["current", "v0"] {
+            std::fs::copy(first.path().join(name), copy.join(name))?;
+        }
+    }
+    db.meta_keyspace.add_copies(&first, ids)
+}
+
+/// Writes the same key to all keyspaces. The next process recovers it as sealed memtables, because
+/// it is in a sealed journal.
+fn write_to_all(path: &Path) -> crate::Result<()> {
+    let db = open(path, 0)?;
+    let mut batch = db.batch();
+    for keyspace in keyspaces(&db) {
+        batch.insert(&keyspace, "key", "value");
+    }
+    assert_eq!(KEYSPACES as usize, batch.len());
+    batch.commit()?;
+    db.persist(PersistMode::SyncAll)?;
+    db.supervisor.journal.get_writer()?.rotate()?;
+    Ok(())
+}
+
+/// Opens the database, and waits until the workers have flushed everything without a write.
+fn open_and_flush(path: &Path) -> crate::Result<()> {
+    let db = open(path, 3)?;
+    let keyspaces = keyspaces(&db);
+    assert_eq!(KEYSPACES as usize, keyspaces.len());
+    wait_until("flushing", || {
+        keyspaces
+            .iter()
+            .all(|keyspace| keyspace.tree.sealed_memtable_count() == 0)
+    });
+    assert!(keyspaces
+        .iter()
+        .all(|keyspace| keyspace.tree.table_count() > 0));
+    Ok(())
+}
+
+/// First every keyspace has a sealed memtable to flush, then every one has a table in level 0 that
+/// may have to be compacted.
+#[test]
+fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("db");
+    create(&path)?;
+
+    write_to_all(&path)?;
+    open_and_flush(&path)?;
+
+    // The only table of a tree is moved to the last level. The next one has the same key, so it
+    // stays in level 0.
+    write_to_all(&path)?;
+    open_and_flush(&path)?;
+
+    // Without workers, everything stays in the queue
+    {
+        let db = open(&path, 0)?;
+        assert!(keyspaces(&db)
+            .iter()
+            .all(|keyspace| keyspace.tree.l0_run_count() > 0));
+        assert_eq!(KEYSPACES as usize, db.worker_pool.rx.len());
+    }
+
+    let db = open(&path, 3)?;
+    let keyspaces = keyspaces(&db);
+    wait_until("compacting", || {
+        db.worker_pool.rx.is_empty()
+            && keyspaces
+                .iter()
+                .all(|keyspace| keyspace.pending_compactions() == 0)
+    });
+    for keyspace in &keyspaces {
+        assert!(keyspace.contains_key("key")?);
+    }
+    Ok(())
+}
+
+/// However often something is requested, and although nobody takes it, no request waits, and only
+/// flushes add up, because there is one for each sealed memtable.
+#[test]
+fn requests_do_not_wait_or_pile_up() -> crate::Result<()> {
+    const REQUESTS: usize = 5_000;
+
+    let folder = tempfile::tempdir()?;
+    let db = Database::builder(&folder)
+        .worker_threads_unchecked(0)
+        .open()?;
+    let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
+
+    // An empty memtable is not sealed, so that is not requested
+    keyspace.request_rotation();
+    assert_eq!(0, db.worker_pool.rx.len());
+    keyspace.insert("key", "value")?;
+
+    let db = with_time_limit("requesting", {
+        let keyspace = keyspace.clone();
+        move || {
+            for _ in 0..REQUESTS {
+                keyspace.request_rotation();
+                keyspace.request_compaction();
+            }
+            assert_eq!(2, db.worker_pool.rx.len());
+
+            for _ in 0..REQUESTS {
+                keyspace.request_flush();
+            }
+            assert_eq!(2 + REQUESTS, db.worker_pool.rx.len());
+            Ok(db)
+        }
+    })?;
+
+    // Once it was taken, it can be requested again
+    keyspace.compaction_started();
+    keyspace.request_compaction();
+    assert_eq!(3 + REQUESTS, db.worker_pool.rx.len());
+
+    // The next memtable was not requested yet
+    keyspace.rotate_memtable()?;
+    keyspace.insert("key", "value")?;
+    keyspace.request_rotation();
+    keyspace.request_rotation();
+    assert_eq!(5 + REQUESTS, db.worker_pool.rx.len());
+    Ok(())
+}
+
+/// Memtables that are full are sealed and flushed, and the counters go back to zero.
+#[test]
+fn requests_are_done() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let db = Database::builder(&folder).worker_threads(2).open()?;
+    let keyspace = db.keyspace("default", || {
+        KeyspaceCreateOptions::default().max_memtable_size(10_000)
+    })?;
+
+    for i in 0..2_000_u32 {
+        keyspace.insert(i.to_be_bytes(), [0; 100])?;
+    }
+    // A worker may have taken the last message and not be done with it, so this waits for what the
+    // messages are about
+    wait_until("working", || {
+        keyspace.tree.table_count() > 0
+            && keyspace.tree.active_memtable().size() <= 10_000
+            && keyspace.tree.sealed_memtable_count() == 0
+            && keyspace.pending_compactions() == 0
+            && db.worker_pool.rx.is_empty()
+    });
+    assert_eq!(2_000, keyspace.len()?);
+    Ok(())
+}

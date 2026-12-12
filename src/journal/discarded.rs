@@ -21,6 +21,9 @@ pub const FOLDER: &str = "discarded-journal-tails";
 /// Copies that are kept. Older ones are removed.
 pub const MAX_COPIES: usize = 4;
 
+/// Copies that there can be at all, if older ones cannot be removed. No other one is made then.
+pub const MAX_LEFTOVER_COPIES: usize = 2 * MAX_COPIES;
+
 /// Where a test stops, as if the process was killed there
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -101,6 +104,13 @@ pub fn keep(journal: &Path, position: u64, bytes: &[u8]) -> Result<PathBuf> {
         {
             newest.path.clone()
         }
+        _ if copies.len() >= MAX_LEFTOVER_COPIES => {
+            return Err(Error::other(format!(
+                "{} already holds {} copies, and older ones could not be removed",
+                folder.display(),
+                copies.len(),
+            )));
+        }
         newest => {
             let number = newest.map_or(0, |copy| copy.number) + 1;
             let path = folder.join(format!("{number}{suffix}"));
@@ -127,14 +137,17 @@ pub fn keep(journal: &Path, position: u64, bytes: &[u8]) -> Result<PathBuf> {
     fsync_directory(&folder)?;
     step(Step::CopyDurable)?;
 
-    // Only now, so that there are never fewer copies than before
+    // Only now, so that there are never fewer copies than before. What has to be kept is kept, so
+    // this does not have to succeed. The next copy tries it again.
     let excess = copies.len().saturating_sub(MAX_COPIES);
     for copy in copies.iter().take(excess) {
-        std::fs::remove_file(&copy.path)?;
+        if let Err(e) = std::fs::remove_file(&copy.path) {
+            log::error!(
+                "Failed to remove {}, an old copy of discarded journal bytes: {e:?}",
+                copy.path.display(),
+            );
+        }
         step(Step::OldCopyRemoved)?;
-    }
-    if excess > 0 {
-        fsync_directory(&folder)?;
     }
 
     Ok(path)

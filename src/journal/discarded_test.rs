@@ -2,7 +2,7 @@
 
 use super::{
     batch_reader::{JournalBatchReader, JournalState},
-    discarded::{Step, FOLDER, MAX_COPIES, STOP_AT},
+    discarded::{Step, FOLDER, MAX_COPIES, MAX_LEFTOVER_COPIES, STOP_AT},
     reader::JournalReader,
     writer::{PersistMode, Writer},
 };
@@ -177,6 +177,42 @@ fn copy_fails() -> crate::Result<()> {
     assert_eq!(vec![100], recover(&path)?);
     assert_eq!(1, files(folder.path()).len());
     assert!(files(folder.path())[0].1 == tail);
+    Ok(())
+}
+
+/// An old copy that cannot be removed does not matter once the new one is durable, until there are
+/// too many.
+#[test]
+fn old_copy_cannot_be_removed() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let copies = folder.path().join(FOLDER);
+
+    // A folder is not removed like a file
+    for number in 1..=MAX_COPIES {
+        std::fs::create_dir_all(copies.join(format!("{number}-0-1.tail")).join("stuck"))?;
+    }
+
+    for count in MAX_COPIES + 1..=MAX_LEFTOVER_COPIES {
+        let path = folder.path().join(format!("{count}.jnl"));
+        torn_journal(&path, count as u8)?;
+        assert_eq!(vec![100], recover(&path)?);
+        assert_eq!(count, std::fs::read_dir(&copies)?.count());
+    }
+
+    let path = folder.path().join("99.jnl");
+    let (bytes, _) = torn_journal(&path, 99)?;
+    for _ in 0..2 {
+        assert!(matches!(recover(&path), Err(Error::Io(_))));
+        assert!(bytes == std::fs::read(&path)?);
+        assert_eq!(MAX_LEFTOVER_COPIES, std::fs::read_dir(&copies)?.count());
+    }
+
+    // Once they can be removed, all that are too many are
+    for number in 1..=MAX_COPIES {
+        std::fs::remove_dir_all(copies.join(format!("{number}-0-1.tail")))?;
+    }
+    assert_eq!(vec![100], recover(&path)?);
+    assert_eq!(MAX_COPIES, std::fs::read_dir(&copies)?.count());
     Ok(())
 }
 

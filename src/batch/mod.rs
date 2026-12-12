@@ -110,6 +110,11 @@ impl WriteBatch {
             return Err(crate::Error::Poisoned);
         }
 
+        // Before anything is written, so that the rest of the batch is not written either
+        for item in &self.data {
+            item.keyspace.check_writable()?;
+        }
+
         let batch_seqno = self.db.supervisor.seqno.next();
 
         journal_writer

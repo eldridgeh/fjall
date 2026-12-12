@@ -315,6 +315,66 @@ fn delete_twice() -> crate::Result<()> {
     new.insert("key", "value")
 }
 
+/// Writes that wait for the journal while a keyspace is deleted come too late, like later ones.
+#[test]
+fn nothing_is_written_to_a_deleted_keyspace() -> crate::Result<()> {
+    fn assert_deleted(what: &str, result: crate::Result<()>) {
+        assert!(
+            matches!(result, Err(crate::Error::KeyspaceDeleted)),
+            "{what}: {result:?}",
+        );
+    }
+
+    type Write = fn(&Fixture) -> crate::Result<()>;
+    let writes: [(&str, Write); 6] = [
+        ("insert", |fixture| fixture.a.insert("key", "late")),
+        ("remove", |fixture| fixture.a.remove("key")),
+        ("weak remove", |fixture| fixture.a.remove_weak("key")),
+        ("clear", |fixture| fixture.a.clear()),
+        ("batch", |fixture| fixture.write("late")),
+        ("ingestion", |fixture| {
+            let mut ingestion = fixture.a.start_ingestion()?;
+            ingestion.write("key", "late")?;
+            ingestion.finish()
+        }),
+    ];
+
+    let fixture = Fixture::new()?;
+    fixture.write("first")?;
+
+    std::thread::scope(|scope| -> crate::Result<()> {
+        let journal_writer = fixture.db.supervisor.journal.get_writer()?;
+        let waiting = writes.map(|(what, write)| {
+            (
+                what,
+                scope.spawn({
+                    let fixture = &fixture;
+                    move || write(fixture)
+                }),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        // What a deletion does while it holds the lock
+        fixture
+            .a
+            .is_deleted
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(journal_writer);
+
+        for (what, write) in waiting {
+            assert_deleted(what, write.join().expect("write panicked"));
+        }
+        Ok(())
+    })?;
+
+    for (what, write) in writes {
+        assert_deleted(what, write(&fixture));
+    }
+    assert_eq!(Some("first".as_bytes().into()), fixture.b.get("key")?);
+    Ok(())
+}
+
 /// Commits and flushes go on while keyspaces are created and deleted.
 #[test]
 fn delete_and_write_at_the_same_time() -> crate::Result<()> {

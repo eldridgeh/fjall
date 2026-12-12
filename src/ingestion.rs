@@ -62,6 +62,7 @@ impl<'a> Ingestion<'a> {
         // |
         // insert seqno=1
         let mut journal_writer = self.keyspace.supervisor.journal.get_writer()?;
+        self.keyspace.check_writable()?;
 
         // IMPORTANT: The memtables have to be in tables before what is ingested. The tree would
         // seal and flush them itself, but only `SealedMemtables` may do that, so nothing is left

@@ -254,10 +254,7 @@ impl Keyspace {
     pub fn clear(&self) -> crate::Result<()> {
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
-        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
-        if self.is_poisoned.is_poisoned() {
-            return Err(crate::Error::Poisoned);
-        }
+        self.check_writable()?;
 
         let seqno = self.supervisor.seqno.next();
 
@@ -288,6 +285,20 @@ impl Keyspace {
             .snapshot_tracker
             .publish_version_upgrades(&self.supervisor.seqno);
 
+        Ok(())
+    }
+
+    /// Returns an error if nothing may be written to the keyspace any more.
+    ///
+    /// The caller must hold the journal lock, and write before it gives it up: a deletion or a
+    /// failure could come in between otherwise.
+    pub(crate) fn check_writable(&self) -> crate::Result<()> {
+        if self.is_poisoned.is_poisoned() {
+            return Err(crate::Error::Poisoned);
+        }
+        if self.is_deleted.load(Ordering::Acquire) {
+            return Err(crate::Error::KeyspaceDeleted);
+        }
         Ok(())
     }
 
@@ -1178,21 +1189,12 @@ impl Keyspace {
         key: K,
         value: V,
     ) -> crate::Result<()> {
-        use std::sync::atomic::Ordering;
-
-        if self.is_deleted.load(Ordering::Relaxed) {
-            return Err(crate::Error::KeyspaceDeleted);
-        }
-
         let key = key.into();
         let value = value.into();
 
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
-        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
-        if self.is_poisoned.is_poisoned() {
-            return Err(crate::Error::Poisoned);
-        }
+        self.check_writable()?;
 
         let seqno = self.supervisor.seqno.next();
 
@@ -1253,20 +1255,11 @@ impl Keyspace {
     ///
     /// Will return `Err` if an IO error occurs.
     pub fn remove<K: Into<UserKey>>(&self, key: K) -> crate::Result<()> {
-        use std::sync::atomic::Ordering;
-
-        if self.is_deleted.load(Ordering::Relaxed) {
-            return Err(crate::Error::KeyspaceDeleted);
-        }
-
         let key = key.into();
 
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
-        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
-        if self.is_poisoned.is_poisoned() {
-            return Err(crate::Error::Poisoned);
-        }
+        self.check_writable()?;
 
         let seqno = self.supervisor.seqno.next();
 
@@ -1339,20 +1332,11 @@ impl Keyspace {
     /// Will return `Err` if an IO error occurs.
     #[doc(hidden)]
     pub fn remove_weak<K: Into<UserKey>>(&self, key: K) -> crate::Result<()> {
-        use std::sync::atomic::Ordering;
-
-        if self.is_deleted.load(Ordering::Relaxed) {
-            return Err(crate::Error::KeyspaceDeleted);
-        }
-
         let key = key.into();
 
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
-        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
-        if self.is_poisoned.is_poisoned() {
-            return Err(crate::Error::Poisoned);
-        }
+        self.check_writable()?;
 
         let seqno = self.supervisor.seqno.next();
 

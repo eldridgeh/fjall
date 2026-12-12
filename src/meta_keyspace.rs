@@ -5,7 +5,7 @@
 use crate::{db::Keyspaces, keyspace::InternalKeyspaceId, Keyspace};
 use byteview::StrView;
 use lsm_tree::{AbstractTree, AnyTree, SeqNo, SequenceNumberCounter, UserValue};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 pub fn encode_config_key(keyspace_id: InternalKeyspaceId, name: &str) -> crate::UserKey {
     use byteorder::{WriteBytesExt, BE};
@@ -52,6 +52,9 @@ pub struct MetaKeyspace {
     #[doc(hidden)]
     pub keyspaces: Arc<RwLock<Keyspaces>>,
 
+    /// See [`MetaKeyspace::lock_changes`]
+    changes: Arc<Mutex<()>>,
+
     seqno_generator: SequenceNumberCounter,
     visible_seqno: SequenceNumberCounter,
 }
@@ -66,6 +69,7 @@ impl MetaKeyspace {
         Self {
             inner,
             keyspaces,
+            changes: Arc::default(),
             seqno_generator,
             visible_seqno,
         }
@@ -90,7 +94,30 @@ impl MetaKeyspace {
         self.inner.get(key, SeqNo::MAX).map_err(Into::into)
     }
 
-    fn maintenance(&self) -> crate::Result<()> {
+    /// Must be held while a keyspace is created or deleted, until the maintenance after that.
+    ///
+    /// The keyspaces are only locked to look at the dictionary or to change it, not while files
+    /// are written: a batch holds the journal lock while it waits for them, and whoever writes to
+    /// the journal or syncs it waits for that batch.
+    ///
+    /// Has to be locked before the journal and the keyspaces.
+    pub(crate) fn lock_changes(&self) -> MutexGuard<'_, ()> {
+        self.changes.lock().expect("lock is poisoned")
+    }
+
+    /// Compacts the meta keyspace.
+    ///
+    /// Should be called after every change, without a lock that a write needs.
+    pub(crate) fn maintenance(&self, _changes: &MutexGuard<'_, ()>) {
+        #[cfg(test)]
+        crate::step::reached(crate::step::Step::MetaKeyspaceMaintenance);
+
+        if let Err(e) = self.compact() {
+            log::warn!("Meta keyspace maintenance failed: {e:?}");
+        }
+    }
+
+    fn compact(&self) -> crate::Result<()> {
         // The meta keyspace is only ever read at `SeqNo::MAX`, so no version of its
         // entries below the next seqno is needed any more: tombstones of deleted
         // keyspaces and superseded entries are dropped, and the version history is
@@ -115,7 +142,7 @@ impl MetaKeyspace {
         keyspace_id: InternalKeyspaceId,
         name: &str,
         keyspace: Keyspace,
-        mut keyspaces: RwLockWriteGuard<'_, Keyspaces>,
+        _changes: &MutexGuard<'_, ()>,
     ) -> crate::Result<()> {
         let mut kvs = keyspace.config.encode_kvs(keyspace_id);
 
@@ -148,13 +175,10 @@ impl MetaKeyspace {
 
         ingestion.finish()?;
 
-        keyspaces.insert(name.into(), keyspace);
-
-        self.maintenance()
-            .inspect_err(|e| {
-                log::warn!("Meta keyspace maintenance failed: {e:?}");
-            })
-            .ok();
+        self.keyspaces
+            .write()
+            .expect("lock is poisoned")
+            .insert(name.into(), keyspace);
 
         Ok(())
     }
@@ -187,13 +211,12 @@ impl MetaKeyspace {
         Ok(())
     }
 
-    pub(crate) fn remove_keyspace(&self, name: &str) -> crate::Result<()> {
-        let mut lock = self.keyspaces.write().expect("lock is poisoned");
-
-        let Some(keyspace) = lock.get(name) else {
-            return Ok(());
-        };
-
+    /// Removes a keyspace on the disk, but not from the dictionary.
+    pub(crate) fn remove_keyspace(
+        &self,
+        keyspace: &Keyspace,
+        _changes: &MutexGuard<'_, ()>,
+    ) -> crate::Result<()> {
         let seqno = self.seqno_generator.next();
 
         let mut ingestion = self.inner.ingestion()?;
@@ -223,14 +246,6 @@ impl MetaKeyspace {
         ingestion.finish()?;
 
         self.visible_seqno.fetch_max(seqno + 1);
-
-        lock.remove(name);
-
-        self.maintenance()
-            .inspect_err(|e| {
-                log::warn!("Meta keyspace maintenance failed: {e:?}");
-            })
-            .ok();
 
         Ok(())
     }

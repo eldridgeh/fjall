@@ -25,11 +25,33 @@ pub enum Step {
     MarkerWritten,
     MarkerSynced,
     MarkerNamed,
+
+    // Creating or deleting a keyspace
+    #[cfg(test)]
+    MetaKeyspaceMaintenance,
 }
 
 #[cfg(test)]
 thread_local! {
     pub static STOP_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
+}
+
+/// What a test looks at when a step is reached
+#[cfg(test)]
+pub type Look = Box<dyn FnMut()>;
+
+#[cfg(test)]
+thread_local! {
+    pub static LOOK_AT: std::cell::RefCell<Option<(Step, Look)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn reached(step: Step) {
+    LOOK_AT.with_borrow_mut(|look_at| {
+        if let Some((_, look)) = look_at.as_mut().filter(|(at, _)| *at == step) {
+            look();
+        }
+    });
 }
 
 #[cfg(test)]

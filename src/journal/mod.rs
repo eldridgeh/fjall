@@ -128,6 +128,14 @@ impl Journal {
         self.writer.lock().map_err(|_| crate::Error::Poisoned)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        matches!(
+            self.writer.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock),
+        )
+    }
+
     pub fn path(&self) -> crate::Result<PathBuf> {
         Ok(self.get_writer()?.path.clone())
     }

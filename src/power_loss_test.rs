@@ -3,11 +3,13 @@
 use crate::{
     flush::worker::run as run_flush,
     ingestion_test::{block, highest},
+    step::{Step, LOOK_AT},
+    supervisor::Supervisor,
     test_disk,
     worker_pool::sync_for_flush,
     AbstractTree, Database, Keyspace, KeyspaceCreateOptions,
 };
-use std::path::Path;
+use std::{cell::Cell, path::Path, rc::Rc};
 use test_log::test;
 
 struct Fixture {
@@ -236,6 +238,81 @@ fn delete_fails_halfway() -> crate::Result<()> {
         Err(crate::Error::Poisoned),
     ));
     Ok(())
+}
+
+fn assert_writes_can_go_on(supervisor: &Supervisor) {
+    assert!(!supervisor.journal.is_locked());
+    assert!(supervisor.keyspaces.try_write().is_ok());
+}
+
+/// Every commit and every sync waits for the journal, and a commit for the keyspaces.
+#[test]
+fn create_and_delete_hold_no_lock_for_long() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    let compactions = Rc::new(Cell::new(0));
+
+    let look = {
+        let compactions = compactions.clone();
+        let supervisor = fixture.db.supervisor.clone();
+        move || {
+            assert_writes_can_go_on(&supervisor);
+            compactions.set(compactions.get() + 1);
+        }
+    };
+    LOOK_AT.set(Some((Step::MetaKeyspaceMaintenance, Box::new(look))));
+
+    fixture.db.keyspace("c", || {
+        assert_writes_can_go_on(&fixture.db.supervisor);
+        KeyspaceCreateOptions::default()
+    })?;
+    assert_eq!(1, compactions.get());
+
+    fixture.db.delete_keyspace(fixture.a.clone())?;
+    assert_eq!(2, compactions.get());
+
+    LOOK_AT.take();
+    Ok(())
+}
+
+#[test]
+fn create_and_delete_hold_no_lock_while_they_wait() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    let db = &fixture.db;
+
+    std::thread::scope(|scope| -> crate::Result<()> {
+        let other = db.meta_keyspace.lock_changes();
+        let a = fixture.a.clone();
+        let deletion = scope.spawn(move || db.delete_keyspace(a));
+        let creation = scope.spawn(move || db.keyspace("c", KeyspaceCreateOptions::default));
+
+        for _ in 0..50 {
+            assert_writes_can_go_on(&db.supervisor);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!deletion.is_finished());
+        assert!(!creation.is_finished());
+
+        drop(other);
+        deletion.join().expect("deletion panicked")?;
+        creation.join().expect("creation panicked")?;
+        Ok(())
+    })?;
+
+    assert!(!db.keyspace_exists("a"));
+    assert!(db.keyspace_exists("c"));
+    Ok(())
+}
+
+/// A handle that is left over from a deleted keyspace does not delete the one that took its name.
+#[test]
+fn delete_twice() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.db.delete_keyspace(fixture.a.clone())?;
+    let new = fixture.db.keyspace("a", KeyspaceCreateOptions::default)?;
+    fixture.db.delete_keyspace(fixture.a.clone())?;
+
+    assert!(fixture.db.keyspace_exists("a"));
+    new.insert("key", "value")
 }
 
 /// Commits and flushes go on while keyspaces are created and deleted.

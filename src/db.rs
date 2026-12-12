@@ -31,7 +31,10 @@ use lsm_tree::{AbstractTree, SequenceNumberCounter};
 use std::{
     fs::remove_dir_all,
     path::Path,
-    sync::{atomic::AtomicUsize, Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, RwLock,
+    },
 };
 
 pub type Keyspaces = HashMap<KeyspaceKey, Keyspace>;
@@ -425,12 +428,18 @@ impl Database {
         // before that, to other keyspaces too, must not be lost then, so they are synced, and the
         // lock is held so that there are no other ones before it is gone.
         //
-        // NOTE: Lock order is journal, then keyspaces, like in a batch
+        // Every write and every sync waits for that lock, so it is only held for these two.
+        let changes = self.meta_keyspace.lock_changes();
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
         if self.is_poisoned.is_poisoned() {
             return Err(crate::Error::Poisoned);
+        }
+
+        // There may be a new one with the same name by now
+        if handle.is_deleted.load(Ordering::Acquire) {
+            return Ok(());
         }
 
         journal_writer
@@ -445,7 +454,7 @@ impl Database {
         // IMPORTANT: The keyspace may be gone even if this fails, because what fails can be the last
         // sync. Then everything that is written to it from now on would be gone too.
         self.meta_keyspace
-            .remove_keyspace(&handle.name)
+            .remove_keyspace(&handle, &changes)
             .inspect_err(|e| {
                 log::error!(
                     "deleting a keyspace failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
@@ -453,9 +462,16 @@ impl Database {
                 self.is_poisoned.poison();
             })?;
 
-        handle
-            .is_deleted
-            .store(true, std::sync::atomic::Ordering::Release);
+        handle.is_deleted.store(true, Ordering::Release);
+        drop(journal_writer);
+
+        self.supervisor
+            .keyspaces
+            .write()
+            .expect("lock is poisoned")
+            .remove(&handle.name);
+
+        self.meta_keyspace.maintenance(&changes);
 
         Ok(())
     }
@@ -497,11 +513,18 @@ impl Database {
     ) -> crate::Result<Keyspace> {
         assert!(is_valid_keyspace_name(name));
 
-        let keyspaces = self.supervisor.keyspaces.write().expect("lock is poisoned");
+        let changes = self.meta_keyspace.lock_changes();
+        let existing = self
+            .supervisor
+            .keyspaces
+            .read()
+            .expect("lock is poisoned")
+            .get(name)
+            .cloned();
 
-        Ok(if let Some(keyspace) = keyspaces.get(name) {
+        Ok(if let Some(keyspace) = existing {
             log::trace!("Opening existing keyspace {name:?}");
-            keyspace.clone()
+            keyspace
         } else {
             let keyspace_id = self.allocate_keyspace_id()?;
 
@@ -521,7 +544,9 @@ impl Database {
             let handle = Keyspace::create_new(keyspace_id, self, name.clone(), opts)?;
 
             self.meta_keyspace
-                .create_keyspace(keyspace_id, &name, handle.clone(), keyspaces)?;
+                .create_keyspace(keyspace_id, &name, handle.clone(), &changes)?;
+
+            self.meta_keyspace.maintenance(&changes);
 
             #[cfg(feature = "__internal_whitebox")]
             crate::drop::increment_drop_counter();

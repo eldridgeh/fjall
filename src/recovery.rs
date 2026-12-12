@@ -3,7 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use crate::{
-    file::{KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
+    file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
     journal::{
         batch_reader::{JournalBatchReader, JournalState},
         manager::EvictionWatermark,
@@ -16,7 +16,17 @@ use crate::{
     Database, HashMap, Keyspace,
 };
 use lsm_tree::AbstractTree;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Syncs the folder of a tree before the tree is opened.
+///
+/// A tree names its current version in a file that it replaces, and then syncs the folder. If the
+/// process stopped in between, the tree opens with the new version, but a power loss could bring
+/// the old one back. By then, the journal with what only the new version has in tables may be gone.
+pub fn sync_tree_folder(folder: &Path) -> crate::Result<()> {
+    fsync_directory(folder)?;
+    Ok(())
+}
 
 /// Recovers keyspaces
 pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::Result<()> {
@@ -74,6 +84,7 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
         }
 
         let path = keyspaces_folder.join(keyspace_id.to_string());
+        sync_tree_folder(&path)?;
 
         let mut recovered_config = KeyspaceCreateOptions::from_kvs(keyspace_id, &db.meta_keyspace)?;
 

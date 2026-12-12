@@ -14,7 +14,7 @@ use crate::{
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
     poison::{PoisonDart, PoisonSignal},
-    recovery::{recover_keyspaces, recover_sealed_memtables},
+    recovery::{recover_keyspaces, recover_sealed_memtables, sync_tree_folder},
     snapshot::Snapshot,
     snapshot_tracker::SnapshotTracker,
     stats::Stats,
@@ -633,8 +633,13 @@ impl Database {
         // that moment visible to snapshots before all of its items are in.
         let meta_visible_seqno = SequenceNumberCounter::default();
 
+        // IMPORTANT: fsync folders on Unix, see `sync_tree_folder`
+        let keyspaces_folder = config.path.join(KEYSPACES_FOLDER);
+        fsync_directory(&keyspaces_folder)?;
+        sync_tree_folder(&keyspaces_folder.join("0"))?;
+
         let meta_tree = lsm_tree::Config::new(
-            config.path.join(KEYSPACES_FOLDER).join("0"),
+            keyspaces_folder.join("0"),
             seqno.clone(),
             meta_visible_seqno.clone(),
         )

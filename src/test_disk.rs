@@ -34,6 +34,10 @@ struct File {
 struct Disk {
     files: BTreeMap<PathBuf, File>,
     folders: BTreeMap<PathBuf, BTreeSet<OsString>>,
+
+    /// Files that were replaced by renaming another one, with what they held when their folder was
+    /// last synced
+    replaced: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 thread_local! {
@@ -51,6 +55,40 @@ fn with(f: impl FnOnce(&mut Disk)) {
 /// Starts to record, before any file exists.
 pub fn start() {
     DISK.set(Some(Disk::default()));
+}
+
+/// Starts to record with the files of a process that stopped. All of them are on the disk.
+pub fn start_with(folder: &Path) {
+    start();
+    with(|disk| {
+        for name in names(folder) {
+            let path = folder.join(&name);
+            if is_journal(&path) {
+                let synced = std::fs::read(&path).expect("should read file");
+                disk.files.insert(
+                    path,
+                    File {
+                        synced,
+                        pending: vec![],
+                    },
+                );
+            }
+        }
+        disk.folders.insert(folder.into(), names(folder));
+    });
+}
+
+/// A file was replaced by renaming another one, and its folder was not synced since.
+///
+/// `before` is what it held until then.
+pub fn replaced(path: &Path, before: Vec<u8>) {
+    with(|disk| {
+        disk.replaced.entry(path.into()).or_insert(before);
+    });
+}
+
+fn is_journal(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "jnl")
 }
 
 pub fn wrote(path: &Path, range: Range<u64>) {
@@ -84,6 +122,7 @@ pub fn sync_failed(path: &Path) {
 pub fn folder_synced(path: &Path) {
     with(|disk| {
         disk.folders.insert(path.into(), names(path));
+        disk.replaced.retain(|file, _| file.parent() != Some(path));
     });
 }
 
@@ -110,17 +149,24 @@ fn copy(from: &[u8], to: &mut [u8], range: Range<u64>) {
     }
 }
 
-/// Loses power: the journals in `folder` become what is on the disk.
+/// Loses power: the journals in `folder`, and all files that were replaced, become what is on the
+/// disk.
 ///
 /// `keep` decides for each sector that was written since the last sync, and each name that is new
-/// since then, whether it reached the disk. Nothing in memory may write to the files any more.
+/// or stands for another file since then, whether it reached the disk. Nothing in memory may write to the files any more.
 pub fn lose_power(folder: &Path, mut keep: impl FnMut() -> bool) {
     with(|disk| {
+        for (path, before) in std::mem::take(&mut disk.replaced) {
+            if !keep() {
+                std::fs::write(path, before).expect("should write file");
+            }
+        }
+
         let durable = disk.folders.entry(folder.into()).or_default();
 
         for name in names(folder) {
             let path = folder.join(&name);
-            if path.extension().is_none_or(|extension| extension != "jnl") {
+            if !is_journal(&path) {
                 continue;
             }
 

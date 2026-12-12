@@ -140,18 +140,7 @@ fn clear_does_not_outrun_the_journal() -> crate::Result<()> {
     fixture.flush(&fixture.b)?;
 
     // The first batch is only in tables
-    {
-        let supervisor = &fixture.db.supervisor;
-        let mut journal_writer = supervisor.journal.get_writer()?;
-        let watermarks =
-            supervisor.build_seqno_map(&supervisor.keyspaces.read().expect("lock is poisoned"));
-        let mut journal_manager = supervisor
-            .journal_manager
-            .write()
-            .expect("lock is poisoned");
-        journal_manager.rotate_journal(&mut journal_writer, watermarks)?;
-        journal_manager.maintenance()?;
-    }
+    evict_journals(&fixture.db)?;
     assert_eq!(1, fixture.db.journal_count());
 
     fixture.write("second")?;
@@ -256,6 +245,92 @@ fn delete_and_write_at_the_same_time() -> crate::Result<()> {
 
     assert_eq!(400, keyspace.len()?);
     assert_eq!(1, db.keyspace_count());
+    Ok(())
+}
+
+fn open_without_workers(path: &Path) -> crate::Result<Database> {
+    Database::builder(path).worker_threads_unchecked(0).open()
+}
+
+fn evict_journals(db: &Database) -> crate::Result<()> {
+    let supervisor = &db.supervisor;
+    let mut journal_writer = supervisor.journal.get_writer()?;
+    let watermarks =
+        supervisor.build_seqno_map(&supervisor.keyspaces.read().expect("lock is poisoned"));
+    let mut journal_manager = supervisor
+        .journal_manager
+        .write()
+        .expect("lock is poisoned");
+    journal_manager.rotate_journal(&mut journal_writer, watermarks)?;
+    journal_manager.maintenance()
+}
+
+/// The process stops after a flush made its table the current version of the tree, and before it
+/// synced the folder. The next process removes the journal, because the batch is in a table.
+#[test]
+fn unfinished_flush_then_reopen_then_power_loss() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let stopped = folder.path().join("stopped");
+
+    let (id, before, version) = {
+        let fixture = Fixture::new()?;
+        fixture.write("first")?;
+        let current = fixture.a.path().join("current");
+        let before = std::fs::read(&current)?;
+        let version = std::fs::read(fixture.a.path().join("v0"))?;
+        fixture.flush(&fixture.a)?;
+        fixture.flush(&fixture.b)?;
+        assert!(before != std::fs::read(&current)?);
+
+        copy(&fixture.folder.path().join("db"), &stopped)?;
+        (fixture.a.id(), before, version)
+    };
+    let tree = stopped.join("keyspaces").join(id.to_string());
+
+    test_disk::start_with(&stopped);
+    test_disk::replaced(&tree.join("current"), before);
+
+    let copied = folder.path().join("after");
+    {
+        let db = open_without_workers(&stopped)?;
+        evict_journals(&db)?;
+        assert_eq!(1, db.journal_count());
+
+        test_disk::lose_power(&stopped, || false);
+        // Removing the version before was not synced either
+        std::fs::write(tree.join("v0"), version)?;
+        copy(&stopped, &copied)?;
+    }
+
+    let db = open_without_workers(&copied)?;
+    for name in ["a", "b"] {
+        let keyspace = db.keyspace(name, KeyspaceCreateOptions::default)?;
+        assert!(keyspace.contains_key("key")?, "{name}");
+    }
+    Ok(())
+}
+
+/// Every folder that has a tree is synced before the tree is used.
+#[test]
+fn recovery_syncs_tree_folders() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write("first")?;
+    let stopped = fixture.folder.path().join("stopped");
+    copy(&fixture.folder.path().join("db"), &stopped)?;
+
+    test_disk::start_with(&stopped);
+    let db = open_without_workers(&stopped)?;
+    let keyspaces = stopped.join("keyspaces");
+    assert!(test_disk::synced_names(&keyspaces).is_some());
+    for dirent in std::fs::read_dir(&keyspaces)? {
+        let path = dirent?.path();
+        assert!(
+            test_disk::synced_names(&path).is_some(),
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(2, db.keyspace_count());
     Ok(())
 }
 

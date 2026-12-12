@@ -193,9 +193,25 @@ fn unfinished_rotation_then_reopen_then_power_loss() -> crate::Result<()> {
 ///
 /// What was reported as synced, or was there when the journals were opened, is always there
 /// later, and nothing keeps the journals from opening.
+///
+/// In several tests, because each one syncs the disk thousands of times.
 #[test]
-fn random_failures() -> crate::Result<()> {
-    for seed in 1..=150_u64 {
+fn random_failures_1() -> crate::Result<()> {
+    random_failures(1..=50)
+}
+
+#[test]
+fn random_failures_2() -> crate::Result<()> {
+    random_failures(51..=100)
+}
+
+#[test]
+fn random_failures_3() -> crate::Result<()> {
+    random_failures(101..=150)
+}
+
+fn random_failures(seeds: std::ops::RangeInclusive<u64>) -> crate::Result<()> {
+    for seed in seeds {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut random = move |bound: u64| {
             state ^= state << 13;

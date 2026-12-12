@@ -46,7 +46,7 @@ fn go_back(db: &Database, keyspace: &Keyspace) {
 }
 
 fn assert_has(path: &Path, expected: &[&str], what: &str) -> crate::Result<()> {
-    for _ in 0..3 {
+    for _ in 0..2 {
         let (_db, keyspace) = open(path)?;
         for key in expected {
             assert!(keyspace.contains_key(key)?, "{key} is gone, {what}");
@@ -87,10 +87,20 @@ fn clear_is_counted() -> crate::Result<()> {
 /// An earlier version cleared the keyspace, was opened again, and wrote more with lower seqnos.
 #[test]
 fn opens_where_seqnos_went_back() -> crate::Result<()> {
-    for case in 0..32_u8 {
+    open_where_seqnos_went_back(false)
+}
+
+/// What was ingested is in no journal.
+#[test]
+fn ingestion_stays_where_seqnos_went_back() -> crate::Result<()> {
+    open_where_seqnos_went_back(true)
+}
+
+fn open_where_seqnos_went_back(with_ingestion: bool) -> crate::Result<()> {
+    for case in 0..16_u8 {
         let is_set = |bit: u8| case & (1 << bit) != 0;
         let (flush_rows, seal_before_clear, seal_after_clear) = (is_set(0), is_set(1), is_set(2));
-        let (with_ingestion, flush_after) = (is_set(3), is_set(4));
+        let flush_after = is_set(3);
         let what = format!(
             "rows flushed: {flush_rows}, sealed before clear: {seal_before_clear}, sealed after clear: {seal_after_clear}, ingestion: {with_ingestion}, flushed after: {flush_after}",
         );

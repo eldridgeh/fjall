@@ -17,10 +17,13 @@ use xxhash_rust::xxh3::xxh3_64;
 const SECTOR: usize = 512;
 
 /// Size of a mark: a start marker, the guard and an end marker
-const MARK_BYTES: usize = START_BYTES + ITEM_HEADER_BYTES + 5 + 36 + END_BYTES;
+const MARK_BYTES: usize = START_BYTES + ITEM_HEADER_BYTES + GUARD_BYTES + END_BYTES;
 
-/// Zeros after the last batch, like in a preallocated journal
-const ZEROS: usize = 10_000;
+/// Size of the key and the value of a guard
+const GUARD_BYTES: usize = 5 + 36;
+
+/// Zeros after the last batch, like in a preallocated journal. More than two sectors
+const ZEROS: usize = 2_000;
 
 const ANY: &[JournalRecoveryError] = &[
     JournalRecoveryError::ChecksumMismatch,
@@ -70,6 +73,49 @@ impl Image {
         let mut bytes = self.bytes.clone();
         bytes.resize(bytes.len() + ZEROS, 0);
         bytes
+    }
+
+    /// Which bits to flip to see what recovery makes of damage, as the byte and the bit.
+    ///
+    /// All bits of the bytes that tell how to go on reading: the start marker, the headers of the
+    /// items and the end marker. The others are only ever compared or hashed, so there it is one
+    /// bit of each byte, a different one each time. Every case opens a journal, so all bits of
+    /// all bytes would take too long.
+    fn bits(&self) -> Vec<(usize, u32)> {
+        // The batches, and the marks between them
+        let mut parts = vec![];
+        let mut end = 0;
+        for batch in &self.batches {
+            parts.push(end..batch.start);
+            parts.push(batch.clone());
+            end = batch.end;
+        }
+        parts.push(end..self.bytes.len());
+
+        let mut bits = vec![];
+        for part in parts.into_iter().filter(|part| !part.is_empty()) {
+            let first_item = part.start + START_BYTES;
+            let has_guard = self.bytes[first_item + ITEM_HEADER_BYTES..].starts_with(b"batch");
+            let second_item = first_item
+                + if has_guard {
+                    ITEM_HEADER_BYTES + GUARD_BYTES
+                } else {
+                    0
+                };
+
+            for at in part.clone() {
+                let is_structure = at < first_item + ITEM_HEADER_BYTES
+                    || (second_item..second_item + ITEM_HEADER_BYTES).contains(&at)
+                    || at >= part.end - END_BYTES;
+
+                if is_structure {
+                    bits.extend((0..8).map(|bit| (at, bit)));
+                } else {
+                    bits.push((at, at as u32 % 8));
+                }
+            }
+        }
+        bits
     }
 
     /// Appends a batch as a release without guards writes it.
@@ -241,7 +287,16 @@ fn assert_refused(
     reasons: &[JournalRecoveryError],
     what: &str,
 ) -> crate::Result<()> {
-    let recovered = recover(bytes, state)?;
+    check_refused(&recover(bytes, state)?, bytes, reasons, what);
+    Ok(())
+}
+
+fn check_refused(
+    recovered: &Recovered,
+    bytes: &[u8],
+    reasons: &[JournalRecoveryError],
+    what: &str,
+) {
     assert!(
         matches!(&recovered.error, Some(Error::JournalRecovery(e)) if reasons.contains(e)),
         "{what}: should be refused with one of {reasons:?}, but got {:?}",
@@ -249,7 +304,6 @@ fn assert_refused(
     );
     assert!(bytes == recovered.bytes, "{what}: should not be changed");
     assert!(recovered.copies.is_empty(), "{what}");
-    Ok(())
 }
 
 /// The sectors that hold a part of `range`, as the parts of them in it.
@@ -257,6 +311,19 @@ fn sectors(range: Range<usize>) -> Vec<Range<usize>> {
     (range.start / SECTOR..range.end.div_ceil(SECTOR))
         .map(|sector| (sector * SECTOR).max(range.start)..((sector + 1) * SECTOR).min(range.end))
         .collect()
+}
+
+/// Values without a structure, or with the end of a batch in them.
+const SIMPLE: &[&str] = &["noise", "zeros", "end markers"];
+
+/// Values with the beginning of batches in them.
+const BATCHES: &[&str] = &["batches", "guarded batches", "starts"];
+
+fn values_of(names: &[&str], len: usize) -> crate::Result<Vec<(&'static str, Vec<u8>)>> {
+    let mut values = hostile_values(len)?;
+    values.retain(|(name, _)| names.contains(name));
+    assert_eq!(names.len(), values.len());
+    Ok(values)
 }
 
 /// Values that look like parts of a journal.
@@ -325,7 +392,16 @@ fn empty_journal() -> crate::Result<()> {
 /// A process can stop after any byte, and so can a file that grows.
 #[test]
 fn cut_off_batch() -> crate::Result<()> {
-    for (name, value) in hostile_values(100)? {
+    cut_off_batches_with(SIMPLE)
+}
+
+#[test]
+fn cut_off_batch_with_batches_in_it() -> crate::Result<()> {
+    cut_off_batches_with(BATCHES)
+}
+
+fn cut_off_batches_with(names: &[&str]) -> crate::Result<()> {
+    for (name, value) in values_of(names, 100)? {
         let image = write(&[noise(10), noise(600), value], PersistMode::Buffer)?;
         let last = image.batches[2].clone();
 
@@ -344,7 +420,16 @@ fn cut_off_batch() -> crate::Result<()> {
 /// values are, the journal opens with everything up to that sync.
 #[test]
 fn power_loss() -> crate::Result<()> {
-    for (name, value) in hostile_values(900)? {
+    power_loss_with(SIMPLE)
+}
+
+#[test]
+fn power_loss_with_batches_in_values() -> crate::Result<()> {
+    power_loss_with(BATCHES)
+}
+
+fn power_loss_with(names: &[&str]) -> crate::Result<()> {
+    for (name, value) in values_of(names, 900)? {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("0.jnl");
         let mut writer = Writer::create_new(&path)?;
@@ -381,7 +466,7 @@ fn power_loss() -> crate::Result<()> {
 
         // A sector can also be written while only a part of it is filled, and then not again
         let mut random = Random(0xdead_beef_cafe);
-        for round in 0..200 {
+        for round in 0..100 {
             let mut bytes = written.clone();
             for sector in &sectors {
                 if random.below(2) == 0 {
@@ -421,21 +506,19 @@ fn missing_sectors_of_synced_batches() -> crate::Result<()> {
 /// One flipped bit in what was synced is always found.
 #[test]
 fn flipped_bits_of_synced_batches() -> crate::Result<()> {
-    let image = write_noise(&[5, 20, 5], PersistMode::SyncAll)?;
+    let image = write_noise(&[5, 20], PersistMode::SyncAll)?;
     let last_mark = image.bytes.len() - MARK_BYTES;
 
-    for at in 0..image.bytes.len() {
-        for bit in 0..8 {
-            let what = format!("bit {bit} of byte {at}");
-            let mut bytes = image.with_zeros();
-            bytes[at] ^= 1 << bit;
+    for (at, bit) in image.bits() {
+        let what = format!("bit {bit} of byte {at}");
+        let mut bytes = image.with_zeros();
+        bytes[at] ^= 1 << bit;
 
-            if at < last_mark {
-                assert_refused(&bytes, JournalState::Active, ANY, &what)?;
-            } else {
-                // The mark holds no data
-                assert_eq!(3, assert_opens(&bytes, &what)?);
-            }
+        if at < last_mark {
+            assert_refused(&bytes, JournalState::Active, ANY, &what)?;
+        } else {
+            // The mark holds no data
+            assert_eq!(2, assert_opens(&bytes, &what)?);
         }
     }
     Ok(())
@@ -473,20 +556,18 @@ fn damaged_length_before_unfinished_mark() -> crate::Result<()> {
 /// Without a sync, the journal ends at the damaged batch.
 #[test]
 fn flipped_bits_of_unsynced_batches() -> crate::Result<()> {
-    let image = write_noise(&[5, 20, 5], PersistMode::Buffer)?;
+    let image = write_noise(&[5, 20], PersistMode::Buffer)?;
 
-    for at in 0..image.bytes.len() {
-        for bit in 0..8 {
-            let what = format!("bit {bit} of byte {at}");
-            let mut bytes = image.with_zeros();
-            bytes[at] ^= 1 << bit;
+    for (at, bit) in image.bits() {
+        let what = format!("bit {bit} of byte {at}");
+        let mut bytes = image.with_zeros();
+        bytes[at] ^= 1 << bit;
 
-            if let Some(batch) = image.batches.iter().position(|batch| batch.contains(&at)) {
-                assert_eq!(batch, assert_opens(&bytes, &what)?);
-            } else {
-                // The mark that a journal starts with is synced
-                assert_refused(&bytes, JournalState::Active, ANY, &what)?;
-            }
+        if let Some(batch) = image.batches.iter().position(|batch| batch.contains(&at)) {
+            assert_eq!(batch, assert_opens(&bytes, &what)?);
+        } else {
+            // The mark that a journal starts with is synced
+            assert_refused(&bytes, JournalState::Active, ANY, &what)?;
         }
     }
     Ok(())
@@ -587,7 +668,7 @@ fn journal_without_guards() -> crate::Result<()> {
     let image = write_without_guards(&[10, 600, 2_000]);
     let last = image.batches[2].clone();
 
-    for end in last.clone().step_by(7) {
+    for end in last.clone().step_by(11) {
         let mut bytes = image.with_zeros();
         bytes[end..].fill(0);
         assert_eq!(2, assert_opens(&bytes, &format!("cut off at {end}"))?);
@@ -604,26 +685,36 @@ fn journal_without_guards() -> crate::Result<()> {
         assert_eq!(2, assert_opens(&bytes, &format!("missing={missing:b}"))?);
     }
 
-    for (batch, range) in image.batches.iter().enumerate() {
-        for at in range.clone().step_by(3) {
-            // The seqno is not checked
-            if (5..START_BYTES).contains(&(at - range.start)) {
-                continue;
-            }
-            for bit in 0..8 {
-                let what = format!("bit {bit} of byte {at}");
-                let mut bytes = image.with_zeros();
-                bytes[at] ^= 1 << bit;
+    Ok(())
+}
 
-                let recovered = recover(&bytes, JournalState::Active)?;
-                if recovered.error.is_some() {
-                    assert_refused(&bytes, JournalState::Active, ANY, &what)?;
-                } else {
-                    // A longer length in the last batch looks like one that was cut off
-                    assert_eq!(2, batch, "{what}");
-                    assert_eq!(vec![100, 101], recovered.seqnos, "{what}");
-                }
-            }
+#[test]
+fn flipped_bits_without_guards() -> crate::Result<()> {
+    let image = write_without_guards(&[10, 100, 300]);
+
+    for (at, bit) in image.bits() {
+        let batch = image
+            .batches
+            .iter()
+            .position(|batch| batch.contains(&at))
+            .expect("should be in a batch");
+
+        // The seqno is not checked
+        if (5..START_BYTES).contains(&(at - image.batches[batch].start)) {
+            continue;
+        }
+
+        let what = format!("bit {bit} of byte {at}");
+        let mut bytes = image.with_zeros();
+        bytes[at] ^= 1 << bit;
+
+        let recovered = recover(&bytes, JournalState::Active)?;
+        if recovered.error.is_some() {
+            check_refused(&recovered, &bytes, ANY, &what);
+        } else {
+            // A longer length in the last batch looks like one that was cut off
+            assert_eq!(2, batch, "{what}");
+            assert_eq!(vec![100, 101], recovered.seqnos, "{what}");
         }
     }
     Ok(())

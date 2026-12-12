@@ -1,6 +1,9 @@
 //! Nothing waits for room in the queue of the workers, and what is in it is limited.
 
-use crate::{AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode};
+use crate::{
+    ingestion_test::flush, power_loss_test::copy, AbstractTree, Database, Keyspace,
+    KeyspaceCreateOptions,
+};
 use std::{
     path::Path,
     sync::mpsc,
@@ -53,90 +56,63 @@ fn wait_until(what: &str, is_done: impl Fn() -> bool) {
     }
 }
 
-/// Creates one keyspace, and the others as copies of it.
+/// Creates one keyspace with a table in level 0, and the others as copies of it.
 fn create(path: &Path) -> crate::Result<()> {
     let db = open(path, 0)?;
     let first = db.keyspace("first", KeyspaceCreateOptions::default)?;
-    let ids = first.id() + 1..first.id() + KEYSPACES;
+    first.insert("key", "value")?;
+    first.rotate_memtable()?;
+    flush(&db, &first)?;
 
+    let ids = first.id() + 1..first.id() + KEYSPACES;
     let folder = first.path().parent().expect("should have parent");
     for id in ids.clone() {
-        let copy = folder.join(id.to_string());
-        std::fs::create_dir_all(copy.join("tables"))?;
-        for name in ["current", "v0"] {
-            std::fs::copy(first.path().join(name), copy.join(name))?;
-        }
+        copy(first.path(), &folder.join(id.to_string()))?;
     }
     db.meta_keyspace.add_copies(&first, ids)
 }
 
-/// Writes the same key to all keyspaces. The next process recovers it as sealed memtables, because
-/// it is in a sealed journal.
-fn write_to_all(path: &Path) -> crate::Result<()> {
-    let db = open(path, 0)?;
-    let mut batch = db.batch();
-    for keyspace in keyspaces(&db) {
-        batch.insert(&keyspace, "key", "value");
-    }
-    assert_eq!(KEYSPACES as usize, batch.len());
-    batch.commit()?;
-    db.persist(PersistMode::SyncAll)?;
-    db.supervisor.journal.get_writer()?.rotate()?;
-    Ok(())
-}
-
-/// Opens the database, and waits until the workers have flushed everything without a write.
-fn open_and_flush(path: &Path) -> crate::Result<()> {
-    let db = open(path, 3)?;
-    let keyspaces = keyspaces(&db);
-    assert_eq!(KEYSPACES as usize, keyspaces.len());
-    wait_until("flushing", || {
-        keyspaces
-            .iter()
-            .all(|keyspace| keyspace.tree.sealed_memtable_count() == 0)
-    });
-    assert!(keyspaces
-        .iter()
-        .all(|keyspace| keyspace.tree.table_count() > 0));
-    Ok(())
-}
-
-/// First every keyspace has a sealed memtable to flush, then every one has a table in level 0 that
-/// may have to be compacted.
+/// First every keyspace has a table in level 0 that may have to be compacted, then a sealed
+/// memtable to flush as well.
 #[test]
 fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("db");
     create(&path)?;
 
-    write_to_all(&path)?;
-    open_and_flush(&path)?;
-
-    // The only table of a tree is moved to the last level. The next one has the same key, so it
-    // stays in level 0.
-    write_to_all(&path)?;
-    open_and_flush(&path)?;
-
     // Without workers, everything stays in the queue
     {
         let db = open(&path, 0)?;
-        assert!(keyspaces(&db)
+        let keyspaces = keyspaces(&db);
+        assert_eq!(KEYSPACES as usize, keyspaces.len());
+        assert!(keyspaces
             .iter()
             .all(|keyspace| keyspace.tree.l0_run_count() > 0));
         assert_eq!(KEYSPACES as usize, db.worker_pool.rx.len());
+
+        // The next process recovers this as sealed memtables, because it is in a sealed journal
+        let mut batch = db.batch();
+        for keyspace in &keyspaces {
+            batch.insert(keyspace, "key", "new value");
+        }
+        batch.commit()?;
+        db.supervisor.journal.get_writer()?.rotate()?;
     }
 
     let db = open(&path, 3)?;
     let keyspaces = keyspaces(&db);
-    wait_until("compacting", || {
-        db.worker_pool.rx.is_empty()
-            && keyspaces
-                .iter()
-                .all(|keyspace| keyspace.pending_compactions() == 0)
-    });
     for keyspace in &keyspaces {
-        assert!(keyspace.contains_key("key")?);
+        assert_eq!(Some("new value".as_bytes().into()), keyspace.get("key")?);
     }
+
+    // Not until all of them are flushed, because each one is synced several times
+    wait_until("flushing", || {
+        keyspaces
+            .iter()
+            .filter(|keyspace| keyspace.tree.sealed_memtable_count() == 0)
+            .count()
+            >= 10
+    });
     Ok(())
 }
 

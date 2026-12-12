@@ -2,7 +2,7 @@
 
 use super::{
     batch_reader::{JournalBatchReader, JournalState},
-    entry::{END_BYTES, ITEM_HEADER_BYTES, START_BYTES},
+    entry::{Entry, END_BYTES, ITEM_HEADER_BYTES, START_BYTES},
     reader::JournalReader,
     tail::check_batch,
     writer::{PersistMode, Writer},
@@ -252,8 +252,9 @@ fn sealed_journal() -> crate::Result<()> {
     )
 }
 
+/// Batches that were written since the same sync can be lost in any order.
 #[test]
-fn missing_sectors_before_intact_batches() -> crate::Result<()> {
+fn missing_sectors_before_unsynced_batches() -> crate::Result<()> {
     let image = write(&[10, 5_000, 10])?;
     let damaged = image.ends[0]..image.ends[1];
 
@@ -265,12 +266,109 @@ fn missing_sectors_before_intact_batches() -> crate::Result<()> {
         bytes[from..to].fill(0);
         bytes.resize(bytes.len() + 10_000, 0);
 
-        assert_refused(
-            &bytes,
-            JournalState::Active,
-            &[JournalRecoveryError::MidJournalCorruption],
-            &format!("missing sector {sector}"),
-        )?;
+        if to == damaged.end {
+            // The next batch starts in the same sector, so that did reach the disk
+            assert_refused(
+                &bytes,
+                JournalState::Active,
+                &[JournalRecoveryError::MidJournalCorruption],
+                &format!("damaged sector {sector}"),
+            )?;
+        } else {
+            assert_ends_after(&image, &bytes, 1, &format!("missing sector {sector}"))?;
+            assert_refused(
+                &bytes,
+                JournalState::Sealed,
+                &[JournalRecoveryError::MidJournalCorruption],
+                &format!("missing sector {sector} of a sealed journal"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Releases without guards do not say what was synced before a batch.
+#[test]
+fn missing_sector_before_batch_without_guard() -> crate::Result<()> {
+    let mut image = write(&[10, 5_000])?;
+
+    let mut items = vec![];
+    Entry::Item {
+        keyspace_id: 1,
+        key: (*b"a").into(),
+        value: (*b"a").into(),
+        value_type: ValueType::Value,
+        compression: lsm_tree::CompressionType::None,
+    }
+    .encode_into(&mut items)?;
+
+    Entry::Start {
+        item_count: 1,
+        seqno: 102,
+    }
+    .encode_into(&mut image.bytes)?;
+    image.bytes.extend(&items);
+    Entry::End(xxhash_rust::xxh3::xxh3_64(&items)).encode_into(&mut image.bytes)?;
+
+    image.bytes[1_024..2_048].fill(0);
+
+    assert_refused(
+        &image.bytes,
+        JournalState::Active,
+        &[JournalRecoveryError::MidJournalCorruption],
+        "missing page",
+    )
+}
+
+/// Whatever a power loss keeps of the sectors written since the last sync, the journal opens
+/// with everything up to that sync, and the batches after it up to the first unfinished one.
+#[test]
+fn power_loss_during_unsynced_batches() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let mut writer = Writer::create_new(&path)?;
+
+    writer.write_raw(1, b"a", b"synced", ValueType::Value, 100)?;
+    let synced = writer.pos()? as usize;
+    writer.persist(PersistMode::SyncAll)?;
+
+    for (i, len) in [10, 700, 10, 900, 10].into_iter().enumerate() {
+        writer.write_raw(1, b"a", &noise(len), ValueType::Value, 101 + i as u64)?;
+        writer.persist(PersistMode::Buffer)?;
+    }
+    let end = writer.pos()? as usize;
+
+    let mut written = std::fs::read(&path)?;
+    written.truncate(end);
+
+    let sectors = (synced / SECTOR..end.div_ceil(SECTOR)).collect::<Vec<_>>();
+    assert!((4..=8).contains(&sectors.len()));
+
+    for missing in 0_u32..(1 << sectors.len()) {
+        let mut bytes = written.clone();
+        for (i, sector) in sectors.iter().enumerate() {
+            if missing & (1 << i) != 0 {
+                bytes[(sector * SECTOR).max(synced)..((sector + 1) * SECTOR).min(end)].fill(0);
+            }
+        }
+        bytes.resize(bytes.len() + 10_000, 0);
+        std::fs::write(&path, &bytes)?;
+
+        let reader = JournalBatchReader::new(JournalReader::new(&path)?, JournalState::Active);
+        let seqnos = reader
+            .map(|batch| batch.map(|batch| batch.seqno))
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap_or_else(|e| panic!("missing={missing:b}: should open, but got {e:?}"));
+
+        assert!(!seqnos.is_empty(), "missing={missing:b}");
+        assert_eq!(
+            (100..100 + seqnos.len() as u64).collect::<Vec<_>>(),
+            seqnos,
+            "missing={missing:b}",
+        );
+        if missing == 0 {
+            assert_eq!(6, seqnos.len());
+        }
     }
     Ok(())
 }
@@ -461,6 +559,7 @@ fn guard_positions() -> crate::Result<()> {
         let mut work = usize::MAX;
         let guard = check_batch(&bytes[position as usize..], &mut work)
             .expect("should be intact")
+            .guard
             .expect("should have a guard");
         assert_eq!((position, synced), (guard.position, guard.synced));
     }

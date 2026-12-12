@@ -10,8 +10,9 @@
 //! journal files are never reused. A process that stops in the middle of a write leaves the
 //! beginning of a batch, followed by zeros or the end of the file.
 //!
-//! Anything else did not come from an unfinished write, and neither did a damaged batch that
-//! intact batches follow. Cutting those off would drop batches that were reported as durable.
+//! Anything else did not come from an unfinished write, and neither did a damaged batch that is
+//! followed by a batch that was written after it was synced. Cutting those off would drop
+//! batches that were reported as durable.
 
 use super::{
     batch_reader::JournalState,
@@ -43,20 +44,31 @@ impl Tail<'_> {
     ///
     /// `reason` is why the batch at the start of the tail was not accepted.
     pub fn damage(&self, reason: JournalRecoveryError) -> Option<JournalRecoveryError> {
-        if self.has_intact_batch() {
-            return Some(JournalRecoveryError::MidJournalCorruption);
+        match self.following_batches() {
+            Following::None => {}
+            // Like the damaged batch, they were written since the last sync. Pages reach the disk
+            // in any order, so a power loss can keep them and lose sectors before them.
+            Following::Unsynced { first }
+                if self.state == JournalState::Active
+                    && self.has_missing_sector(self.sector_start(first)) =>
+            {
+                return None;
+            }
+            Following::Unsynced { .. } | Following::Synced => {
+                return Some(JournalRecoveryError::MidJournalCorruption);
+            }
         }
 
         let is_unfinished = if self.ends_in_end_marker() {
             // The batch was written as a whole, so it is unfinished only if a part of it did not
             // reach the disk. All of a sealed journal did.
-            self.state == JournalState::Active && self.has_missing_sector()
+            self.state == JournalState::Active && self.has_missing_sector(self.bytes.len())
         } else {
             let end = self.start + self.bytes.len() as u64;
 
             // The batch goes on where nothing was written
             self.reached > end
-                || (self.state == JournalState::Active && self.has_missing_sector())
+                || (self.state == JournalState::Active && self.has_missing_sector(self.bytes.len()))
                 // No batch was ever completed here: there is no end marker, nor all the items of a
                 // batch with something else in the place of one
                 || (reason != JournalRecoveryError::TooManyItems && !self.has_end_marker())
@@ -78,44 +90,82 @@ impl Tail<'_> {
             .any(|end| parse_end(end).is_some())
     }
 
-    /// Whether a sector holds only zeros.
-    fn has_missing_sector(&self) -> bool {
+    /// Returns where the sector that holds the byte at `at` starts in the tail.
+    ///
+    /// The sector that an intact batch starts in did reach the disk.
+    fn sector_start(&self, at: usize) -> usize {
+        #[expect(clippy::cast_possible_truncation, reason = "less than SECTOR_BYTES")]
+        let offset = ((self.start + at as u64) % SECTOR_BYTES as u64) as usize;
+        at.saturating_sub(offset)
+    }
+
+    /// Whether a sector in the first `len` bytes holds only zeros.
+    fn has_missing_sector(&self, len: usize) -> bool {
+        let bytes = self.bytes.get(..len).unwrap_or(self.bytes);
+
         // The batch shares its first sector with the batch before it. A single zero there is as
         // likely a damaged byte as a missing sector, so it does not count.
         #[expect(clippy::cast_possible_truncation, reason = "less than SECTOR_BYTES")]
         let used = (self.start % SECTOR_BYTES as u64) as usize;
         let shared = (SECTOR_BYTES - used) % SECTOR_BYTES;
-        let (first, rest) = self
-            .bytes
-            .split_at_checked(shared)
-            .unwrap_or((self.bytes, &[]));
+        let (first, rest) = bytes.split_at_checked(shared).unwrap_or((bytes, &[]));
 
         let is_zero = |sector: &[u8]| sector.iter().all(|byte| *byte == 0);
 
         (first.len() > 1 && is_zero(first)) || rest.chunks(SECTOR_BYTES).any(is_zero)
     }
 
-    /// Whether an intact batch starts anywhere after the start of the tail.
-    fn has_intact_batch(&self) -> bool {
+    /// Looks for intact batches that start anywhere after the start of the tail.
+    fn following_batches(&self) -> Following {
         // A value can hold anything, including many beginnings of batches that all run on to the
         // end of the tail. Bounding the work keeps recovery linear: past it, the tail counts as
         // damaged, which loses nothing.
         let mut work = self.bytes.len().saturating_mul(16).saturating_add(1 << 20);
 
-        (1..self.bytes.len()).any(|at| {
-            let Some(bytes) = self.bytes.get(at..) else {
-                return false;
-            };
+        let mut following = Following::None;
+        let mut at = 1;
 
+        while let Some(bytes) = self.bytes.get(at..).filter(|bytes| !bytes.is_empty()) {
             match check_batch(bytes, &mut work) {
-                Ok(guard) => {
-                    // A batch at another position is a copy inside of a value
-                    guard.is_none_or(|guard| guard.position == self.start + at as u64)
+                // A batch at another position is a copy inside of a value
+                Ok(batch)
+                    if batch
+                        .guard
+                        .is_some_and(|guard| guard.position != self.start + at as u64) =>
+                {
+                    at += 1;
                 }
-                Err(NotIntact) => work == 0,
+                Ok(batch) => {
+                    // When it was written, was it known that the damaged batch was synced?
+                    if batch.guard.is_none_or(|guard| guard.synced > self.start) {
+                        return Following::Synced;
+                    }
+                    if matches!(following, Following::None) {
+                        following = Following::Unsynced { first: at };
+                    }
+                    at += batch.len;
+                }
+                Err(NotIntact) if work == 0 => return Following::Synced,
+                Err(NotIntact) => at += 1,
             }
-        })
+        }
+
+        following
     }
+}
+
+/// The intact batches after a damaged one
+enum Following {
+    None,
+
+    /// Every one of them was written before the damaged batch was synced
+    Unsynced {
+        /// Where the first one starts in the tail
+        first: usize,
+    },
+
+    /// The damaged batch was synced before one of them was written, or may have been
+    Synced,
 }
 
 /// Returns the checksum in an end marker, if it is one.
@@ -125,13 +175,22 @@ pub fn parse_end(bytes: &[u8; END_BYTES]) -> Option<u64> {
     (*tag == u8::from(Tag::End) && magic == MAGIC_BYTES).then(|| u64::from_le_bytes(*checksum))
 }
 
+/// A batch that matches its checksum
+#[derive(Debug)]
+pub struct IntactBatch {
+    pub guard: Option<Guard>,
+
+    /// Size of the whole batch
+    pub len: usize,
+}
+
 #[derive(Debug)]
 pub struct NotIntact;
 
-/// Checks whether `bytes` start with a batch that matches its checksum, and returns its guard.
+/// Checks whether `bytes` start with a batch that matches its checksum.
 ///
 /// Takes what it looks at from `work`, and stops when that is used up.
-pub fn check_batch(bytes: &[u8], work: &mut usize) -> Result<Option<Guard>, NotIntact> {
+pub fn check_batch(bytes: &[u8], work: &mut usize) -> Result<IntactBatch, NotIntact> {
     let (start, body) = bytes.split_first_chunk::<START_BYTES>().ok_or(NotIntact)?;
     let [tag, item_count @ .., _, _, _, _, _, _, _, _] = start;
     if *tag != u8::from(Tag::Start) {
@@ -163,7 +222,10 @@ pub fn check_batch(bytes: &[u8], work: &mut usize) -> Result<Option<Guard>, NotI
         guard.is_none_or(|guard| guard.item_count == item_count && Some(guard.seqno) == seqno);
 
     if is_start_intact && xxh3_64(items) == checksum {
-        Ok(guard)
+        Ok(IntactBatch {
+            guard,
+            len: START_BYTES + items.len() + END_BYTES,
+        })
     } else {
         Err(NotIntact)
     }

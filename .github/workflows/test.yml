@@ -105,6 +105,80 @@ jobs:
         run: cargo nextest run --features lz4 --no-fail-fast
       - name: Run doc tests
         run: cargo test --doc
+  phases:
+    # Temporary: where a deletion beside a busy writer spends its time, and what slows Windows down
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        runner: [1, 2, 3, 4]
+        exclude:
+          - { os: ubuntu-latest, runner: 2 }
+          - { os: ubuntu-latest, runner: 3 }
+          - { os: ubuntu-latest, runner: 4 }
+          - { os: macos-latest, runner: 2 }
+          - { os: macos-latest, runner: 3 }
+          - { os: macos-latest, runner: 4 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - run: cargo test --features lz4 --no-run
+      - name: Phases
+        run: cargo test --features lz4 --lib -- --exact journal::phases_test::phases --ignored --nocapture
+      - name: All tests three times, with the machine watched
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $disk = Start-Job -ArgumentList "$PWD/disk.txt" {
+            param($out)
+            Get-Counter -Continuous -SampleInterval 1 -Counter @(
+              '\PhysicalDisk(*)\Avg. Disk sec/Write'
+              '\PhysicalDisk(*)\Avg. Disk sec/Read'
+              '\PhysicalDisk(*)\Disk Writes/sec'
+              '\PhysicalDisk(*)\Disk Reads/sec'
+              '\PhysicalDisk(*)\Disk Write Bytes/sec'
+              '\PhysicalDisk(*)\Current Disk Queue Length'
+              '\Processor(_Total)\% Processor Time'
+              '\Processor(_Total)\% Privileged Time'
+              '\Memory\Available MBytes'
+            ) | ForEach-Object {
+              $values = $_.CounterSamples | ForEach-Object {
+                "$($_.InstanceName) $($_.Path -replace '^.*\\')=$([math]::Round($_.CookedValue, 5))"
+              }
+              Add-Content $out "$($_.Timestamp.ToString('HH:mm:ss')) $($values -join '; ')"
+            }
+          }
+          $top = Start-Job -ArgumentList "$PWD/top.txt" {
+            param($out)
+            $before = @{}
+            while ($true) {
+              $now = @{}
+              Get-Process | ForEach-Object { $now["$($_.Name) $($_.Id)"] = $_.CPU }
+              $used = $now.GetEnumerator() | ForEach-Object {
+                [pscustomobject]@{ Name = $_.Key; Cpu = $_.Value - [double]$before[$_.Key] }
+              } | Sort-Object Cpu -Descending | Select-Object -First 5
+              $line = ($used | ForEach-Object { "$($_.Name)=$([math]::Round($_.Cpu, 1))" }) -join ', '
+              Add-Content $out "$((Get-Date).ToString('HH:mm:ss')) $line"
+              $before = $now
+              Start-Sleep 2
+            }
+          }
+          $failed = 0
+          foreach ($run in 1..3) {
+            echo "RUN $run"
+            cargo nextest run --features lz4 --no-fail-fast
+            if ($LASTEXITCODE) { $failed++ }
+          }
+          Receive-Job $disk, $top
+          Stop-Job $disk, $top
+          echo 'DISK'
+          Get-Content disk.txt
+          echo 'TOP'
+          Get-Content top.txt
+          exit $failed
   codecov:
     # This uploads to another service
     if: github.ref_name != 'uncannydb-release-blockers'

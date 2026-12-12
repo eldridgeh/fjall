@@ -175,6 +175,9 @@ impl MetaKeyspace {
 
         ingestion.finish()?;
 
+        #[cfg(test)]
+        crate::step::mark("meta table");
+
         self.keyspaces
             .write()
             .expect("lock is poisoned")

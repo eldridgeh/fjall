@@ -93,12 +93,12 @@ impl Tail<'_> {
             return Verdict::Damaged(JournalRecoveryError::MidJournalCorruption);
         }
 
-        // The batch goes on where nothing was written. If there seems to be the end of one, a
-        // damaged length may have skipped it, or it is a part of a value.
+        // The batch goes on where nothing was written. If there is the end of one anywhere, a
+        // damaged length may have skipped it, so this may have been a whole batch, and even a
+        // synced one, if the mark after it is not whole. The end can also be a part of a value.
         let is_cut_off = matches!(following, Following::None)
             && self.reached > self.start + self.bytes.len() as u64;
-        let is_plainly_cut_off =
-            is_cut_off && !self.has_missing_sector() && !self.ends_in_end_marker();
+        let is_plainly_cut_off = is_cut_off && !self.has_missing_sector() && !self.has_end_marker();
 
         match self.state {
             JournalState::Active if is_plainly_cut_off => Verdict::CutOff,
@@ -125,12 +125,6 @@ impl Tail<'_> {
             }
             _ => Verdict::Unfinished,
         }
-    }
-
-    fn ends_in_end_marker(&self) -> bool {
-        self.bytes
-            .last_chunk::<END_BYTES>()
-            .is_some_and(|end| parse_end(end).is_some())
     }
 
     fn has_end_marker(&self) -> bool {

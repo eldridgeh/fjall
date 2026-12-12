@@ -8,7 +8,7 @@ use super::{
     tail::check_batch,
     writer::{PersistMode, Writer},
 };
-use crate::{Error, JournalRecoveryError};
+use crate::{file::MAGIC_BYTES, Error, JournalRecoveryError};
 use lsm_tree::{CompressionType, ValueType};
 use std::{ops::Range, path::PathBuf};
 use test_log::test;
@@ -189,7 +189,8 @@ fn recover(bytes: &[u8], state: JournalState) -> crate::Result<Recovered> {
 
 /// The journal opens, with exactly its first batches. Returns how many.
 ///
-/// What is cut off is either copied as it was, or goes on after the end of what was written.
+/// What is cut off is copied as it was, unless it is only the beginning of a batch: then it has no
+/// missing sector, and no end marker.
 fn assert_opens(bytes: &[u8], what: &str) -> crate::Result<usize> {
     let recovered = recover(bytes, JournalState::Active)?;
     assert!(
@@ -219,7 +220,13 @@ fn assert_opens(bytes: &[u8], what: &str) -> crate::Result<usize> {
             let has_missing_sector = sectors(recovered.bytes.len()..recovered.bytes.len() + len)
                 .into_iter()
                 .any(|sector| bytes[sector].iter().all(|byte| *byte == 0));
-            assert!(!has_missing_sector, "{what}: should keep a copy");
+            let has_end_marker = cut_off
+                .windows(END_BYTES)
+                .any(|end| end[0] == 3 && end.ends_with(MAGIC_BYTES));
+            assert!(
+                !has_missing_sector && !has_end_marker,
+                "{what}: should keep a copy",
+            );
         }
         [copy] => assert!(cut_off == copy, "{what}: should copy what is cut off"),
         _ => panic!("{what}: should not keep more than one copy"),
@@ -429,6 +436,35 @@ fn flipped_bits_of_synced_batches() -> crate::Result<()> {
                 // The mark holds no data
                 assert_eq!(3, assert_opens(&bytes, &what)?);
             }
+        }
+    }
+    Ok(())
+}
+
+/// A synced batch with a damaged length seems to go on after the end of the journal. If the mark
+/// after it is not whole, nothing proves that it was synced, but it is kept.
+#[test]
+fn damaged_length_before_unfinished_mark() -> crate::Result<()> {
+    let image = write_noise(&[10, 300], PersistMode::SyncAll)?;
+    let batch = image.batches[1].clone();
+
+    // The highest byte of the on-disk length, which comes before the key, "a"
+    let guard = START_BYTES + ITEM_HEADER_BYTES + 5 + 36;
+    let length = batch.start + guard + ITEM_HEADER_BYTES - 1;
+
+    for end in batch.end..image.bytes.len() {
+        for at in [length, length - 4] {
+            let what = format!("mark ends at {end}, length at {at}");
+            let mut bytes = image.with_zeros();
+            bytes[end..].fill(0);
+            bytes[at] ^= 1;
+
+            let recovered = recover(&bytes, JournalState::Active)?;
+            assert!(recovered.error.is_none(), "{what}");
+            assert_eq!(vec![100], recovered.seqnos, "{what}");
+            assert_eq!(1, recovered.copies.len(), "{what}");
+            assert!(recovered.copies[0].len() >= batch.len(), "{what}");
+            assert_eq!(1, assert_opens(&bytes, &what)?);
         }
     }
     Ok(())

@@ -1,0 +1,155 @@
+//! What a journal reports and holds after a write, a sync or a rotation fails.
+
+use super::{
+    batch_reader::{JournalBatchReader, JournalState},
+    reader::JournalReader,
+    writer::{Fault, PersistMode, Writer},
+};
+use crate::Error;
+use lsm_tree::ValueType;
+use std::path::Path;
+use test_log::test;
+
+fn write(writer: &mut Writer, seqno: u64) -> crate::Result<usize> {
+    writer.write_raw(1, b"key", &[7; 1_000], ValueType::Value, seqno)
+}
+
+fn read(path: &Path, state: JournalState) -> crate::Result<Vec<u64>> {
+    JournalBatchReader::new(JournalReader::new(path)?, state)
+        .map(|batch| batch.map(|batch| batch.seqno))
+        .collect()
+}
+
+/// Nothing is written or reported as synced after a failure.
+fn assert_stays_broken(writer: &mut Writer) {
+    for _ in 0..2 {
+        assert!(matches!(write(writer, 900), Err(Error::Poisoned)));
+        assert!(matches!(writer.write_clear(1, 901), Err(Error::Poisoned),));
+        for mode in [
+            PersistMode::Buffer,
+            PersistMode::SyncData,
+            PersistMode::SyncAll,
+        ] {
+            assert!(matches!(writer.persist(mode), Err(Error::Poisoned)));
+        }
+        assert!(matches!(writer.rotate(), Err(Error::Poisoned)));
+    }
+}
+
+#[test]
+fn failed_write_is_final() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let mut writer = Writer::create_new(&path)?;
+
+    write(&mut writer, 100)?;
+    writer.persist(PersistMode::SyncAll)?;
+
+    writer.fault = Some(Fault::Write);
+    assert!(write(&mut writer, 101).is_err());
+    assert_stays_broken(&mut writer);
+    drop(writer);
+
+    assert!(!folder.path().join("1.jnl").try_exists()?);
+    assert_eq!(vec![100], read(&path, JournalState::Active)?);
+    Ok(())
+}
+
+/// A sync that succeeds after one that failed says nothing about the pages before it.
+#[test]
+fn failed_sync_is_final() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let mut writer = Writer::create_new(&path)?;
+
+    write(&mut writer, 100)?;
+    writer.fault = Some(Fault::Sync);
+    assert!(matches!(
+        writer.persist(PersistMode::SyncAll),
+        Err(Error::Io(_)),
+    ));
+    let end = writer.pos()?;
+    assert_stays_broken(&mut writer);
+    assert_eq!(end, writer.pos()?, "should not write a sync mark");
+    assert!(!folder.path().join("1.jnl").try_exists()?);
+    Ok(())
+}
+
+/// The batch is durable, so its sync is not reported as failed. Only what comes after it is.
+#[test]
+fn failed_sync_mark_does_not_fail_the_sync() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let mut writer = Writer::create_new(&path)?;
+
+    write(&mut writer, 100)?;
+    writer.persist(PersistMode::SyncAll)?;
+    write(&mut writer, 101)?;
+    writer.fault = Some(Fault::SyncMark);
+    writer.persist(PersistMode::SyncAll)?;
+    assert_eq!(None, writer.fault, "should have tried to write the mark");
+
+    assert_stays_broken(&mut writer);
+    drop(writer);
+
+    // The half of the mark that was written is cut off
+    assert_eq!(vec![100, 101], read(&path, JournalState::Active)?);
+    Ok(())
+}
+
+/// Once the next journal may exist, this one counts as sealed, so it is not written to again.
+#[test]
+fn failed_rotation_is_final() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let mut writer = Writer::create_new(&path)?;
+
+    write(&mut writer, 100)?;
+    writer.fault = Some(Fault::Rotate);
+    assert!(matches!(writer.rotate(), Err(Error::Io(_))));
+    assert!(folder.path().join("1.jnl").try_exists()?);
+
+    let sealed = std::fs::read(&path)?;
+    assert_stays_broken(&mut writer);
+    drop(writer);
+    assert!(sealed == std::fs::read(&path)?);
+
+    assert_eq!(vec![100], read(&path, JournalState::Sealed)?);
+    assert!(read(&folder.path().join("1.jnl"), JournalState::Active)?.is_empty());
+    Ok(())
+}
+
+/// The database stops taking writes, and opens again with everything that was reported as synced.
+#[test]
+fn database_after_failed_writes() -> crate::Result<()> {
+    for fault in [Fault::Write, Fault::Sync, Fault::SyncMark] {
+        let folder = tempfile::tempdir()?;
+
+        {
+            let db = crate::Database::builder(&folder).open()?;
+            let keyspace = db.keyspace("default", Default::default)?;
+            keyspace.insert("before", "ok")?;
+            db.persist(PersistMode::SyncAll)?;
+
+            db.supervisor.journal.get_writer()?.fault = Some(fault);
+            let result = keyspace
+                .insert("during", "ok")
+                .and_then(|()| db.persist(PersistMode::SyncAll));
+            assert_eq!(fault == Fault::SyncMark, result.is_ok(), "{fault:?}");
+
+            assert!(keyspace.insert("after", "ok").is_err(), "{fault:?}");
+            assert!(db.persist(PersistMode::SyncAll).is_err(), "{fault:?}");
+        }
+
+        let db = crate::Database::builder(&folder).open()?;
+        let keyspace = db.keyspace("default", Default::default)?;
+        assert!(keyspace.contains_key("before")?, "{fault:?}");
+        if fault == Fault::SyncMark {
+            assert!(keyspace.contains_key("during")?);
+        }
+        assert!(!keyspace.contains_key("after")?, "{fault:?}");
+        keyspace.insert("after", "ok")?;
+        db.persist(PersistMode::SyncAll)?;
+    }
+    Ok(())
+}

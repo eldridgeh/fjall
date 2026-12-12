@@ -39,11 +39,32 @@ pub struct Writer {
     /// Whether a batch was written since the last sync mark
     is_sync_unmarked: bool,
 
-    /// Whether a write or a sync failed, which leaves the end of the journal unknown
+    /// Whether a write, a sync or a rotation failed
+    ///
+    /// What the journal holds is not known then, and it stays that way: a later sync can
+    /// succeed although pages from before it were dropped. So nothing is written to the journal
+    /// and nothing is reported as synced until the database is opened again.
     is_broken: bool,
+
+    /// Where the next test fault happens
+    #[cfg(test)]
+    pub(crate) fault: Option<Fault>,
 
     compression: CompressionType,
     compression_threshold: usize,
+}
+
+/// Where a test makes the writer fail
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    /// A write stops halfway
+    Write,
+    Sync,
+    /// A sync mark is written halfway
+    SyncMark,
+    /// The next journal is created, but its folder is not synced
+    Rotate,
 }
 
 /// The persist mode allows setting the durability guarantee of previous writes
@@ -79,10 +100,32 @@ impl Writer {
         Ok(self.file.get_ref().metadata()?.len())
     }
 
+    /// Returns an error if an earlier failure left the journal in an unknown state.
+    fn check_usable(&self) -> crate::Result<()> {
+        if self.is_broken {
+            return Err(crate::Error::Poisoned);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_at(&mut self, at: Fault) -> std::io::Result<()> {
+        if self.fault.take_if(|fault| *fault == at).is_some() {
+            return Err(std::io::Error::other(format!("test fault: {at:?}")));
+        }
+        Ok(())
+    }
+
+    /// Seals this journal and goes on with the next one.
+    ///
+    /// Recovery takes every journal but the last one as sealed, and as synced as a whole. So the
+    /// next one is only created after a sync that succeeded, and once it may exist, nothing is
+    /// written to this one again, whether the rotation succeeds or not.
     pub fn rotate(&mut self) -> crate::Result<(PathBuf, PathBuf)> {
-        // The next journal is created once this one is synced, so the mark that ends it is
-        // synced too
-        if self.is_sync_unmarked && !self.is_broken {
+        self.check_usable()?;
+
+        // The mark that ends the journal is synced with it
+        if self.is_sync_unmarked {
             self.write_sync_mark()?;
         }
         self.persist(PersistMode::SyncAll)?;
@@ -131,13 +174,20 @@ impl Writer {
         let new_path = folder.join(format!("{}.jnl", journal_id + 1));
         log::debug!("Rotating active journal to {}", new_path.display());
 
-        let comp = self.compression;
-        let compt = self.compression_threshold;
-        *self = Self::create_new(new_path.clone())?;
-        self.set_compression(comp, compt);
+        self.is_broken = true;
+
+        let mut next = Self::create_new(new_path.clone())?;
+        next.set_compression(self.compression, self.compression_threshold);
+
+        #[cfg(test)]
+        self.fail_at(Fault::Rotate)?;
 
         // IMPORTANT: fsync folder on Unix
+        //
+        // Before the next journal is used: what is synced in a file is lost with the file
         fsync_directory(&folder)?;
+
+        *self = next;
 
         Ok((prev_path, new_path))
     }
@@ -169,6 +219,8 @@ impl Writer {
             synced: 0,
             is_sync_unmarked: false,
             is_broken: false,
+            #[cfg(test)]
+            fault: None,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -206,6 +258,8 @@ impl Writer {
                 synced: 0,
                 is_sync_unmarked: false,
                 is_broken: false,
+                #[cfg(test)]
+                fault: None,
                 compression: CompressionType::None,
                 compression_threshold: 0,
             });
@@ -227,6 +281,8 @@ impl Writer {
             synced: 0,
             is_sync_unmarked: false,
             is_broken: false,
+            #[cfg(test)]
+            fault: None,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -239,9 +295,18 @@ impl Writer {
             self.path.display(),
         );
 
+        self.check_usable()?;
+
         if self.is_buffer_dirty {
             self.flush()?;
             self.is_buffer_dirty = false;
+        }
+
+        #[cfg(test)]
+        if mode != PersistMode::Buffer {
+            self.fail_at(Fault::Sync).inspect_err(|_| {
+                self.is_broken = true;
+            })?;
         }
 
         match mode {
@@ -263,19 +328,19 @@ impl Writer {
             self.is_broken = true;
         })?;
 
-        // NOTE: After a failed write or sync, a sync that succeeds says nothing about the bytes
-        // before it
-        if self.is_broken {
-            return Ok(());
-        }
-
         if let Some(position) = self.position {
             self.synced = position;
         }
 
         if self.is_sync_unmarked {
-            self.write_sync_mark()?;
-            self.flush()?;
+            // The sync succeeded, and is reported as such even if its mark cannot be written
+            if let Err(e) = self.write_sync_mark().and_then(|()| Ok(self.flush()?)) {
+                self.is_broken = true;
+                log::error!(
+                    "Failed to mark a sync in journal file at {}, so it is not written to again: {e:?}",
+                    self.path.display(),
+                );
+            }
         }
 
         Ok(())
@@ -295,6 +360,13 @@ impl Writer {
     /// Writes out `buf`, and clears it.
     fn write_buf(&mut self) -> std::io::Result<usize> {
         let len = self.buf.len();
+
+        #[cfg(test)]
+        if self.fault == Some(Fault::Write) {
+            self.file.write_all(self.buf.split_at(len / 2).0)?;
+            self.is_broken = true;
+            self.fail_at(Fault::Write)?;
+        }
 
         self.file.write_all(&self.buf).inspect_err(|_| {
             self.is_broken = true;
@@ -317,6 +389,8 @@ impl Writer {
         seqno: SeqNo,
         hasher: &mut Xxh3,
     ) -> crate::Result<usize> {
+        self.check_usable()?;
+
         let item_count = u32::try_from(item_count)
             .ok()
             .and_then(|count| count.checked_add(1))
@@ -380,6 +454,8 @@ impl Writer {
         let mut hasher = Xxh3::default();
 
         self.write_start(0, 0, &mut hasher)?;
+        #[cfg(test)]
+        self.fail_at(Fault::SyncMark)?;
         self.write_end(&hasher)?;
 
         self.is_buffer_dirty = true;

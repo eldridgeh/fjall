@@ -16,6 +16,8 @@ pub mod writer;
 mod tail_test;
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod writer_test;
 
 use self::writer::PersistMode;
 use crate::file::fsync_directory;

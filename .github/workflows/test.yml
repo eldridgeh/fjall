@@ -105,6 +105,16 @@ jobs:
         run: cargo nextest run --features lz4 --no-fail-fast
       - name: Run doc tests
         run: cargo test --doc
+  mutations:
+    # Temporary: which tests fail without each sync
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - run: python3 mutate.py
   codecov:
     # This uploads to another service
     if: github.ref_name != 'uncannydb-release-blockers'

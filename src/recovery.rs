@@ -254,11 +254,7 @@ pub fn recover_sealed_memtables(
                     wm.keyspace.name,
                 );
 
-                if !tree.active_memtable().is_empty() {
-                    // NOTE: This removes the sealed memtables too
-                    tree.clear_active_memtable();
-                    wm.keyspace.lock_sealed_memtables().clear();
-                }
+                wm.keyspace.sealed_memtables.clear_memtables(tree);
             } else if let Some(sealed_memtable) = wm.keyspace.seal_memtable() {
                 log::trace!("Sealed active memtable of keyspace {:?}", wm.keyspace.name);
 

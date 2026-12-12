@@ -5,6 +5,7 @@
 mod config;
 pub mod name;
 pub mod options;
+mod sealed;
 mod write_delay;
 
 #[cfg(test)]
@@ -23,12 +24,13 @@ use crate::{
 };
 use lsm_tree::{AbstractTree, AnyTree, Memtable, SeqNo, UserKey, UserValue};
 use options::CreateOptions;
+use sealed::SealedMemtables;
 use std::{
     ops::RangeBounds,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -84,10 +86,7 @@ pub struct KeyspaceInner {
     #[doc(hidden)]
     pub tree: AnyTree,
 
-    /// The sealed memtables of the tree, oldest first
-    ///
-    /// The tree does not hand them out, but a flush has to choose between them.
-    pub(crate) sealed_memtables: Mutex<Vec<Arc<Memtable>>>,
+    pub(crate) sealed_memtables: SealedMemtables,
 
     pub(crate) supervisor: Supervisor,
 
@@ -286,9 +285,7 @@ impl Keyspace {
     ///
     /// The caller must hold the journal lock, so that no write is going on.
     pub(crate) fn seal_memtable(&self) -> Option<Arc<Memtable>> {
-        let memtable = self.tree.rotate_memtable()?;
-        self.lock_sealed_memtables().push(memtable.clone());
-        Some(memtable)
+        self.sealed_memtables.seal(&self.tree)
     }
 
     /// Returns the memtables that can be flushed.
@@ -299,38 +296,12 @@ impl Keyspace {
         &self,
         _journal_writer: &MutexGuard<'_, crate::journal::writer::Writer>,
     ) -> Vec<Arc<Memtable>> {
-        self.lock_sealed_memtables().clone()
-    }
-
-    /// Returns those of `memtables` that were not flushed or cleared yet.
-    pub(crate) fn still_sealed(&self, memtables: &[Arc<Memtable>]) -> Vec<Arc<Memtable>> {
-        let sealed = self.lock_sealed_memtables();
-        memtables
-            .iter()
-            .filter(|memtable| sealed.iter().any(|sealed| sealed.id() == memtable.id()))
-            .cloned()
-            .collect()
-    }
-
-    /// Removes memtables that are not in the tree any more.
-    pub(crate) fn forget_sealed(&self, memtables: &[Arc<Memtable>]) {
-        self.lock_sealed_memtables().retain(|sealed| {
-            memtables
-                .iter()
-                .all(|memtable| memtable.id() != sealed.id())
-        });
+        self.sealed_memtables.all()
     }
 
     /// Removes all tables and memtables.
     pub(crate) fn clear_tree(&self) -> crate::Result<()> {
-        self.tree.clear()?;
-        self.lock_sealed_memtables().clear();
-        Ok(())
-    }
-
-    #[expect(clippy::expect_used)]
-    pub(crate) fn lock_sealed_memtables(&self) -> MutexGuard<'_, Vec<Arc<Memtable>>> {
-        self.sealed_memtables.lock().expect("lock is poisoned")
+        self.sealed_memtables.clear(&self.tree)
     }
 
     /// Returns the number of blob bytes on disk that are not referenced.
@@ -375,7 +346,7 @@ impl Keyspace {
             name,
             tree,
             config,
-            sealed_memtables: Mutex::default(),
+            sealed_memtables: SealedMemtables::default(),
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
             is_deleted: AtomicBool::default(),
@@ -427,7 +398,7 @@ impl Keyspace {
             name,
             config,
             tree,
-            sealed_memtables: Mutex::default(),
+            sealed_memtables: SealedMemtables::default(),
             is_deleted: AtomicBool::default(),
             is_poisoned: db.is_poisoned.clone(),
             stats: db.stats.clone(),
@@ -870,11 +841,7 @@ impl Keyspace {
 
         drop(journal_writer);
 
-        self.supervisor.flush_manager.enqueue(Arc::new(FlushTask {
-            keyspace: self.clone(),
-        }));
-
-        self.worker_messager.send(WorkerMessage::Flush).ok();
+        self.request_flush();
 
         {
             // NOTE: If the difference between watermark is too large, and
@@ -957,6 +924,15 @@ impl Keyspace {
         }
 
         throttled
+    }
+
+    /// Lets a worker flush the sealed memtables.
+    pub(crate) fn request_flush(&self) {
+        self.supervisor.flush_manager.enqueue(Arc::new(FlushTask {
+            keyspace: self.clone(),
+        }));
+
+        self.worker_messager.send(WorkerMessage::Flush).ok();
     }
 
     pub(crate) fn request_rotation(&self) {

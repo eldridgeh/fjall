@@ -106,6 +106,10 @@ mod file;
 mod flush;
 mod guard;
 mod ingestion;
+
+#[cfg(test)]
+mod ingestion_test;
+
 mod iter;
 mod journal;
 mod keyspace;

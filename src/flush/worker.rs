@@ -5,7 +5,10 @@
 use crate::{
     snapshot_tracker::SnapshotTracker, write_buffer_manager::WriteBufferManager, Keyspace,
 };
-use lsm_tree::{merge::Merger, AbstractTree, AnyTree, InternalValue, Memtable, SeqNo, ValueType};
+use lsm_tree::{
+    merge::Merger, AbstractTree, AnyTree, BlobFile, InternalValue, Memtable, SeqNo, Table,
+    ValueType,
+};
 use std::{iter::Peekable, sync::Arc};
 
 /// Writes sealed memtables of a keyspace to tables.
@@ -27,7 +30,9 @@ pub fn run(
     let flush_lock = keyspace.tree.get_flush_lock();
 
     // Another flush may have written some of them, while this one waited for the lock
-    let memtables = keyspace.still_sealed(synced);
+    let memtables = keyspace
+        .sealed_memtables
+        .still_sealed(&keyspace.tree, synced)?;
 
     if memtables.is_empty() {
         log::trace!("Nothing to flush");
@@ -36,11 +41,25 @@ pub fn run(
 
     let flushed_bytes = memtables.iter().map(|memtable| memtable.size()).sum();
 
-    flush_memtables(&keyspace.tree, &memtables, gc_watermark).inspect_err(|e| {
-        log::error!("Flush error: {e:?}");
-    })?;
+    if let Some((tables, blob_files)) = write_tables(&keyspace.tree, &memtables, gc_watermark)
+        .inspect_err(|e| {
+            log::error!("Flush error: {e:?}");
+        })?
+    {
+        keyspace
+            .sealed_memtables
+            .replace(
+                &keyspace.tree,
+                &memtables,
+                &tables,
+                blob_files.as_deref(),
+                gc_watermark,
+            )
+            .inspect_err(|e| {
+                log::error!("Flush error: {e:?}");
+            })?;
+    }
 
-    keyspace.forget_sealed(&memtables);
     drop(flush_lock);
 
     write_buffer_manager.free(flushed_bytes);
@@ -50,33 +69,23 @@ pub fn run(
     Ok(())
 }
 
-/// Same as [`AbstractTree::flush`], but for some of the sealed memtables instead of all.
-///
-/// They have to be the oldest ones, in the order in which they were sealed. The caller has to hold
-/// the flush lock of the tree.
-fn flush_memtables(
+type Tables = (Vec<Table>, Option<Vec<BlobFile>>);
+
+/// Writes memtables to tables, which are not in the tree yet.
+fn write_tables(
     tree: &AnyTree,
     memtables: &[Arc<Memtable>],
     gc_watermark: SeqNo,
-) -> crate::Result<()> {
-    let ids = memtables
-        .iter()
-        .map(|memtable| memtable.id())
-        .collect::<Vec<_>>();
-
+) -> crate::Result<Option<Tables>> {
     let merger = Merger::new(
         memtables
             .iter()
             .map(|memtable| memtable.iter().map(Ok))
             .collect::<Vec<_>>(),
     );
-    let stream = LiveVersions::new(merger, gc_watermark);
 
-    if let Some((tables, blob_files)) = tree.flush_to_tables(stream)? {
-        tree.register_tables(&tables, blob_files.as_deref(), None, &ids, gc_watermark)?;
-    }
-
-    Ok(())
+    tree.flush_to_tables(LiveVersions::new(merger, gc_watermark))
+        .map_err(Into::into)
 }
 
 /// Leaves out the versions of a key that no snapshot can read any more.
@@ -148,7 +157,7 @@ mod tests {
 
     /// Writes random versions of a few keys to two trees, and flushes one with lsm-tree.
     #[test]
-    fn flush_memtables_is_the_same_as_in_lsm_tree() -> crate::Result<()> {
+    fn tables_are_the_same_as_from_lsm_tree() -> crate::Result<()> {
         for seed in 1..=60_u64 {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut random = move |bound: u64| {
@@ -192,7 +201,10 @@ mod tests {
             let gc_watermark = random(count + 2);
             {
                 let _lock = ours.get_flush_lock();
-                flush_memtables(ours, &sealed, gc_watermark)?;
+                let (tables, _) =
+                    write_tables(ours, &sealed, gc_watermark)?.expect("should write tables");
+                let ids = sealed.iter().map(|x| x.id()).collect::<Vec<_>>();
+                ours.register_tables(&tables, None, None, &ids, gc_watermark)?;
             }
             let lock = theirs.get_flush_lock();
             theirs.flush(&lock, gc_watermark)?;

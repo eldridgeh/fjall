@@ -74,7 +74,7 @@ impl Fixture {
     }
 }
 
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for dirent in std::fs::read_dir(from)? {
         let dirent = dirent?;

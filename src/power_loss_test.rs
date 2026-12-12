@@ -13,10 +13,12 @@ use std::{cell::Cell, path::Path, rc::Rc};
 use test_log::test;
 
 struct Fixture {
-    folder: tempfile::TempDir,
     db: Database,
     a: Keyspace,
     b: Keyspace,
+
+    /// Last, so that it is removed after the database has written to it for the last time
+    folder: tempfile::TempDir,
 }
 
 impl Fixture {

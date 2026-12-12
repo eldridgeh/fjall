@@ -17,6 +17,8 @@ pub mod writer;
 #[cfg(test)]
 mod discarded_test;
 #[cfg(test)]
+mod format_test;
+#[cfg(test)]
 mod lock_test;
 #[cfg(test)]
 mod power_loss_test;

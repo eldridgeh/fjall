@@ -2,14 +2,26 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::entry::serialize_marker_item;
+use super::entry::ITEM_HEADER_BYTES;
 use crate::keyspace::InternalKeyspaceId;
-use lsm_tree::{CompressionType, SeqNo, ValueType};
+use lsm_tree::SeqNo;
 
 /// The meta keyspace, which never writes to the journal
 const KEYSPACE_ID: InternalKeyspaceId = 0;
 
 const KEY: &[u8] = b"batch";
+
+/// What the item of every guard starts with, up to its value
+const ITEM_START: [u8; ITEM_HEADER_BYTES + 5] = [
+    2, // Item
+    0, // Value
+    0, // Not compressed
+    0, 0, 0, 0, 0, 0, 0, 0, // Keyspace ID
+    5, 0, // Length of the key
+    36, 0, 0, 0, // Length of the value
+    36, 0, 0, 0, // The same on the disk
+    b'b', b'a', b't', b'c', b'h',
+];
 
 /// The first item of every batch, which repeats what the start marker says.
 ///
@@ -50,24 +62,16 @@ pub struct Guard {
 }
 
 impl Guard {
-    pub fn encode_into(&self, writer: &mut Vec<u8>) -> crate::Result<()> {
-        let mut value = Vec::with_capacity(4 + 8 + 8 + 8 + 8);
-        value.extend(self.item_count.to_le_bytes());
-        value.extend(self.seqno.to_le_bytes());
-        value.extend(self.position.to_le_bytes());
-        value.extend(self.synced.to_le_bytes());
-        value.extend(self.key.to_le_bytes());
-
-        serialize_marker_item(
-            writer,
-            KEYSPACE_ID,
-            KEY,
-            &value,
-            ValueType::Value,
-            CompressionType::None,
-        )?;
-
-        Ok(())
+    /// Writes the guard as an item, like `serialize_marker_item` does.
+    ///
+    /// Every batch has one, so this is written out instead.
+    pub fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&ITEM_START);
+        buf.extend_from_slice(&self.item_count.to_le_bytes());
+        buf.extend_from_slice(&self.seqno.to_le_bytes());
+        buf.extend_from_slice(&self.position.to_le_bytes());
+        buf.extend_from_slice(&self.synced.to_le_bytes());
+        buf.extend_from_slice(&self.key.to_le_bytes());
     }
 
     pub fn is_guard(keyspace_id: InternalKeyspaceId, key: &[u8]) -> bool {

@@ -18,7 +18,7 @@ use std::{
     io::{BufWriter, Seek, Write},
     path::{Path, PathBuf},
 };
-use xxhash_rust::xxh3::Xxh3;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 // TODO: this should be a database configuration
 #[cfg(not(test))]
@@ -67,6 +67,15 @@ pub struct Writer {
 
     compression: CompressionType,
     compression_threshold: usize,
+}
+
+/// What the checksum of a batch does not cover yet
+struct Unhashed {
+    /// Where that starts in `Writer::buf`
+    from: usize,
+
+    /// What was written out before, if anything was
+    before: Option<Xxh3>,
 }
 
 fn new_key() -> std::io::Result<u64> {
@@ -460,15 +469,10 @@ impl Writer {
         Ok(len)
     }
 
-    /// Writes what every batch starts with: the start marker, and the guard that repeats it.
+    /// Puts what every batch starts with into `buf`: the start marker, and the guard that repeats it.
     ///
-    /// `item_count` does not include the guard.
-    fn write_start(
-        &mut self,
-        item_count: usize,
-        seqno: SeqNo,
-        hasher: &mut Xxh3,
-    ) -> crate::Result<usize> {
+    /// `item_count` does not include the guard. The items have to be put into `buf` after that.
+    fn begin_batch(&mut self, item_count: usize, seqno: SeqNo) -> crate::Result<Unhashed> {
         self.check_usable()?;
 
         let item_count = u32::try_from(item_count)
@@ -492,7 +496,9 @@ impl Writer {
         self.buf.clear();
         Entry::Start { item_count, seqno }.encode_into(&mut self.buf)?;
 
-        let start_bytes = self.buf.len();
+        // The checksum does not cover the start marker
+        let from = self.buf.len();
+
         Guard {
             item_count,
             seqno,
@@ -500,24 +506,41 @@ impl Writer {
             synced: self.synced,
             key: self.key,
         }
-        .encode_into(&mut self.buf)?;
+        .encode_into(&mut self.buf);
 
-        hasher.update(self.buf.get(start_bytes..).unwrap_or_default());
+        Ok(Unhashed { from, before: None })
+    }
+
+    /// Writes out the items in `buf` if there are many, so that a large batch is not held in memory
+    /// twice. Returns how many bytes were written.
+    fn write_full_buf(&mut self, unhashed: &mut Unhashed) -> crate::Result<usize> {
+        if self.buf.len() < JOURNAL_BUFFER_BYTES {
+            return Ok(0);
+        }
+
+        unhashed
+            .before
+            .get_or_insert_with(Xxh3::default)
+            .update(self.buf.get(unhashed.from..).unwrap_or_default());
+        unhashed.from = 0;
 
         self.write_buf().map_err(Into::into)
     }
 
-    /// Writes an item or clear marker that was put into `buf`.
-    fn write_entry(&mut self, hasher: &mut Xxh3) -> crate::Result<usize> {
-        hasher.update(&self.buf);
-        self.write_buf().map_err(Into::into)
-    }
+    /// Adds the end marker to the batch and writes out what is left of it. Returns how many bytes
+    /// were written.
+    fn end_batch(&mut self, unhashed: Unhashed) -> crate::Result<usize> {
+        let rest = self.buf.get(unhashed.from..).unwrap_or_default();
 
-    /// Writes a batch end marker to the journal
-    fn write_end(&mut self, hasher: &Xxh3) -> crate::Result<usize> {
-        debug_assert!(self.buf.is_empty());
-
-        Entry::End(hasher.digest()).encode_into(&mut self.buf)?;
+        // Most batches are small, and hashing them in one go takes less time
+        let checksum = match unhashed.before {
+            Some(mut hasher) => {
+                hasher.update(rest);
+                hasher.digest()
+            }
+            None => xxh3_64(rest),
+        };
+        Entry::End(checksum).encode_into(&mut self.buf)?;
 
         self.write_buf().map_err(Into::into)
     }
@@ -529,12 +552,15 @@ impl Writer {
     /// survive a power loss right after the sync, only be there when the bytes before it are
     /// damaged later.
     fn write_sync_mark(&mut self) -> crate::Result<()> {
-        let mut hasher = Xxh3::default();
+        let unhashed = self.begin_batch(0, 0)?;
 
-        self.write_start(0, 0, &mut hasher)?;
         #[cfg(test)]
-        self.fail_at(Fault::SyncMark)?;
-        self.write_end(&hasher)?;
+        if self.fault == Some(Fault::SyncMark) {
+            self.write_buf()?;
+            self.fail_at(Fault::SyncMark)?;
+        }
+
+        self.end_batch(unhashed)?;
 
         self.is_sync_unmarked = false;
 
@@ -557,8 +583,7 @@ impl Writer {
         value_type: ValueType,
         seqno: u64,
     ) -> crate::Result<usize> {
-        let mut hasher = Xxh3::default();
-        let mut byte_count = self.write_start(1, seqno, &mut hasher)?;
+        let unhashed = self.begin_batch(1, seqno)?;
         self.is_sync_unmarked = true;
 
         let compression = self.compression_for(value);
@@ -570,10 +595,8 @@ impl Writer {
             value_type,
             compression,
         )?;
-        byte_count += self.write_entry(&mut hasher)?;
-        byte_count += self.write_end(&hasher)?;
 
-        Ok(byte_count)
+        self.end_batch(unhashed)
     }
 
     pub(crate) fn write_clear(
@@ -581,15 +604,12 @@ impl Writer {
         keyspace_id: InternalKeyspaceId,
         seqno: SeqNo,
     ) -> crate::Result<usize> {
-        let mut hasher = Xxh3::default();
-        let mut byte_count = self.write_start(1, seqno, &mut hasher)?;
+        let unhashed = self.begin_batch(1, seqno)?;
         self.is_sync_unmarked = true;
 
         Entry::Clear { keyspace_id }.encode_into(&mut self.buf)?;
-        byte_count += self.write_entry(&mut hasher)?;
-        byte_count += self.write_end(&hasher)?;
 
-        Ok(byte_count)
+        self.end_batch(unhashed)
     }
 
     pub fn write_batch<'a>(
@@ -602,13 +622,12 @@ impl Writer {
             return Ok(0);
         }
 
-        let mut hasher = Xxh3::default();
-        let mut byte_count = self.write_start(batch_size, seqno, &mut hasher)?;
+        let mut unhashed = self.begin_batch(batch_size, seqno)?;
         self.is_sync_unmarked = true;
 
-        for item in items {
-            debug_assert!(self.buf.is_empty());
+        let mut byte_count = 0;
 
+        for item in items {
             let compression = self.compression_for(&item.value);
             serialize_marker_item(
                 &mut self.buf,
@@ -618,10 +637,10 @@ impl Writer {
                 item.value_type,
                 compression,
             )?;
-            byte_count += self.write_entry(&mut hasher)?;
+            byte_count += self.write_full_buf(&mut unhashed)?;
         }
 
-        byte_count += self.write_end(&hasher)?;
+        byte_count += self.end_batch(unhashed)?;
 
         Ok(byte_count)
     }

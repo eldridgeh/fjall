@@ -300,8 +300,35 @@ impl Keyspace {
     }
 
     /// Removes all tables and memtables.
-    pub(crate) fn clear_tree(&self) -> crate::Result<()> {
+    fn clear_tree(&self) -> crate::Result<()> {
         self.sealed_memtables.clear(&self.tree)
+    }
+
+    /// Clears the keyspace again, if the clear with this seqno did not reach the tree.
+    ///
+    /// A clear changes the tree at once, before anything else is written to the keyspace. So if a
+    /// table has something newer, the tree was cleared, and all that it has came after that.
+    /// Clearing it again would lose what an ingestion put there, which is not in the journal.
+    /// Batches from before the clear are older than that table too, so they were not replayed.
+    ///
+    /// Returns whether it was cleared.
+    pub(crate) fn replay_clear(&self, seqno: SeqNo) -> crate::Result<bool> {
+        if self
+            .tree
+            .get_highest_persisted_seqno()
+            .is_some_and(|persisted| persisted > seqno)
+        {
+            log::debug!(
+                "Keyspace {:?} was cleared before, and written to since",
+                self.name,
+            );
+            return Ok(false);
+        }
+
+        self.clear_tree().inspect_err(|e| {
+            log::error!("Keyspace clear failed during recovery: {e}");
+        })?;
+        Ok(true)
     }
 
     /// Returns the number of blob bytes on disk that are not referenced.

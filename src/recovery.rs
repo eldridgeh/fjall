@@ -227,11 +227,9 @@ pub fn recover_sealed_memtables(
                         lsn: batch.seqno,
                     });
 
-                handle.clear_tree().inspect_err(|e| {
-                    log::error!("Keyspace clear failed during recovery: {e}");
-                })?;
-
-                persisted_seqnos.remove(keyspace_id);
+                if handle.replay_clear(batch.seqno)? {
+                    persisted_seqnos.remove(keyspace_id);
+                }
             }
         }
 

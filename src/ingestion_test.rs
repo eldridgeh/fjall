@@ -192,3 +192,70 @@ fn empty_ingestion_does_nothing() -> crate::Result<()> {
     assert!(keyspace.contains_key("key")?);
     Ok(())
 }
+
+/// What is ingested is not in the journal, so replaying a clear from before it must not remove it.
+#[test]
+fn ingestion_after_clear_stays() -> crate::Result<()> {
+    for seal_journal in [false, true] {
+        for flush_before in [false, true] {
+            let what = format!("sealed journal: {seal_journal}, flushed before: {flush_before}");
+            let folder = tempfile::tempdir()?;
+            let path = folder.path().join("db");
+            {
+                let (db, keyspace) = open(&path)?;
+                keyspace.insert("cleared", "value")?;
+                if flush_before {
+                    keyspace.rotate_memtable()?;
+                    flush(&db, &keyspace)?;
+                }
+                keyspace.clear()?;
+
+                let mut ingestion = keyspace.start_ingestion()?;
+                ingestion.write("ingested", "value")?;
+                ingestion.finish()?;
+
+                if seal_journal {
+                    db.supervisor.journal.get_writer()?.rotate()?;
+                }
+                keyspace.insert("after", "value")?;
+            }
+
+            for _ in 0..3 {
+                let (_db, keyspace) = open(&path)?;
+                assert!(!keyspace.contains_key("cleared")?, "{what}");
+                assert!(keyspace.contains_key("ingested")?, "{what}");
+                assert!(keyspace.contains_key("after")?, "{what}");
+                assert_eq!(2, keyspace.len()?, "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The process stopped between the journal and the tree, so the clear still has to happen.
+#[test]
+fn unfinished_clear_is_replayed() -> crate::Result<()> {
+    for seal_journal in [false, true] {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("db");
+        {
+            let (db, keyspace) = open(&path)?;
+            keyspace.insert("flushed", "value")?;
+            keyspace.rotate_memtable()?;
+            flush(&db, &keyspace)?;
+            keyspace.insert("in memory", "value")?;
+
+            let mut journal_writer = db.supervisor.journal.get_writer()?;
+            journal_writer.write_clear(keyspace.id(), db.supervisor.seqno.next())?;
+            if seal_journal {
+                journal_writer.rotate()?;
+            }
+        }
+
+        for _ in 0..2 {
+            let (_db, keyspace) = open(&path)?;
+            assert!(keyspace.is_empty()?, "sealed journal: {seal_journal}");
+        }
+    }
+    Ok(())
+}

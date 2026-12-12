@@ -3,6 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::{
+    discarded::{self, Step},
     entry::END_BYTES,
     guard::Guard,
     reader::JournalReader,
@@ -216,15 +217,27 @@ impl JournalBatchReader {
                     );
                     return Err(crate::Error::JournalRecovery(reason));
                 }
-                Verdict::CutOff | Verdict::Unfinished => {
+                Verdict::CutOff => {
                     log::warn!(
                         "Journal {path} ends in an unfinished write at {start}, discarding {len} bytes",
+                    );
+                }
+                Verdict::Unfinished => {
+                    let copy = discarded::keep(&self.reader.path, start, &bytes).inspect_err(|e| {
+                        log::error!(
+                            "Journal {path} has {len} bytes at {start} that are to be discarded, but they could not be copied, so it is left as it is: {e:?}",
+                        );
+                    })?;
+                    log::error!(
+                        "Journal {path} ends in {len} bytes at {start} that are not intact. Nothing shows that they were synced, so they are taken for a write that was interrupted, and discarded. A copy is in {}",
+                        copy.display(),
                     );
                 }
             }
         }
 
         self.reader.truncate(start)?;
+        discarded::step(Step::JournalTruncated)?;
 
         Ok(())
     }

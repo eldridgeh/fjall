@@ -227,6 +227,65 @@ fn sealed_journals_current_then_released() {
     check_journals!(fjall_3_1_13, folder.path());
 }
 
+/// Bytes that recovery discards are kept in a folder next to the journals. The released version
+/// ignores it, and leaves it alone.
+#[test]
+fn released_ignores_discarded_journal_tails() -> fjall::Result<()> {
+    const PAGE: usize = 4_096;
+
+    let folder = tempfile::tempdir()?;
+    let damaged = folder.path().join("damaged");
+
+    {
+        let path = folder.path().join("db");
+        let db = Database::builder(&path).open()?;
+        let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        keyspace.insert("synced", "ok")?;
+        db.persist(PersistMode::SyncAll)?;
+        keyspace.insert("torn", noise(4 * PAGE))?;
+        copy(&path, &damaged)?;
+
+        let mut journal = std::fs::read(damaged.join("0.jnl"))?;
+        journal[2 * PAGE..3 * PAGE].fill(0);
+        std::fs::write(damaged.join("0.jnl"), journal)?;
+    }
+
+    let copies = || -> std::io::Result<Vec<Vec<u8>>> {
+        std::fs::read_dir(damaged.join("discarded-journal-tails"))?
+            .map(|dirent| std::fs::read(dirent?.path()))
+            .collect()
+    };
+
+    {
+        let db = Database::builder(&damaged).open()?;
+        let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        assert!(keyspace.contains_key("synced")?);
+        assert!(!keyspace.contains_key("torn")?);
+    }
+    let kept = copies()?;
+    assert_eq!(1, kept.len());
+
+    {
+        let db = fjall_3_1_13::Database::builder(&damaged)
+            .open()
+            .expect("should open");
+        let keyspace = db
+            .keyspace("default", fjall_3_1_13::KeyspaceCreateOptions::default)
+            .expect("should open keyspace");
+        assert!(keyspace.contains_key("synced").expect("should read"));
+        assert!(!keyspace.contains_key("torn").expect("should read"));
+        keyspace.insert("released", "ok").expect("should write");
+    }
+    assert!(kept == copies()?);
+
+    let db = Database::builder(&damaged).open()?;
+    let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
+    assert!(keyspace.contains_key("synced")?);
+    assert!(keyspace.contains_key("released")?);
+    assert!(kept == copies()?);
+    Ok(())
+}
+
 /// A damaged start marker is never replayed, see upstream issue 364.
 #[test]
 fn journal_start_marker_is_checked() -> fjall::Result<()> {

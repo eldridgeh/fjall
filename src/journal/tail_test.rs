@@ -2,6 +2,7 @@
 
 use super::{
     batch_reader::{JournalBatchReader, JournalState},
+    discarded::FOLDER,
     entry::{Entry, END_BYTES, ITEM_HEADER_BYTES, START_BYTES},
     reader::JournalReader,
     tail::check_batch,
@@ -141,6 +142,10 @@ struct Recovered {
 
     /// What the journal holds afterwards
     bytes: Vec<u8>,
+
+    /// What was cut off and kept
+    copies: Vec<Vec<u8>>,
+
     path: PathBuf,
     _folder: tempfile::TempDir,
 }
@@ -165,16 +170,26 @@ fn recover(bytes: &[u8], state: JournalState) -> crate::Result<Recovered> {
     }
     assert!(reader.next().is_none(), "should stay finished");
 
+    let copies = match std::fs::read_dir(folder.path().join(FOLDER)) {
+        Ok(dirents) => dirents
+            .map(|dirent| std::fs::read(dirent?.path()))
+            .collect::<std::io::Result<_>>()?,
+        Err(_) => vec![],
+    };
+
     Ok(Recovered {
         seqnos,
         error,
         bytes: std::fs::read(&path)?,
+        copies,
         path,
         _folder: folder,
     })
 }
 
 /// The journal opens, with exactly its first batches. Returns how many.
+///
+/// What is cut off is either copied as it was, or goes on after the end of what was written.
 fn assert_opens(bytes: &[u8], what: &str) -> crate::Result<usize> {
     let recovered = recover(bytes, JournalState::Active)?;
     assert!(
@@ -190,6 +205,25 @@ fn assert_opens(bytes: &[u8], what: &str) -> crate::Result<usize> {
         "{what}",
     );
     assert!(bytes.starts_with(&recovered.bytes), "{what}");
+
+    let cut_off = &bytes[recovered.bytes.len()..];
+    let len = cut_off
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |x| x + 1);
+    let cut_off = &cut_off[..len];
+
+    match recovered.copies.as_slice() {
+        [] if len == 0 => {}
+        [] => {
+            let has_missing_sector = sectors(recovered.bytes.len()..recovered.bytes.len() + len)
+                .into_iter()
+                .any(|sector| bytes[sector].iter().all(|byte| *byte == 0));
+            assert!(!has_missing_sector, "{what}: should keep a copy");
+        }
+        [copy] => assert!(cut_off == copy, "{what}: should copy what is cut off"),
+        _ => panic!("{what}: should not keep more than one copy"),
+    }
     Ok(count)
 }
 
@@ -207,6 +241,7 @@ fn assert_refused(
         recovered.error,
     );
     assert!(bytes == recovered.bytes, "{what}: should not be changed");
+    assert!(recovered.copies.is_empty(), "{what}");
     Ok(())
 }
 

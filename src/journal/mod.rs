@@ -3,6 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 pub mod batch_reader;
+mod discarded;
 pub mod entry;
 pub mod error;
 mod guard;
@@ -12,6 +13,8 @@ mod recovery;
 mod tail;
 pub mod writer;
 
+#[cfg(test)]
+mod discarded_test;
 #[cfg(test)]
 mod tail_test;
 #[cfg(test)]

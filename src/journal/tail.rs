@@ -76,7 +76,7 @@ pub enum Verdict {
     /// The process stopped while it wrote the batch, so that was never synced
     CutOff,
 
-    /// An unfinished write, as far as can be told
+    /// An unfinished write, as far as can be told, so a copy is kept
     ///
     /// If the mark of the last sync did not reach the disk, damage after that sync looks the same.
     Unfinished,

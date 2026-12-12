@@ -643,7 +643,7 @@ fn resume(path: &std::path::Path) -> crate::Result<(Writer, usize)> {
     }
 
     let mut writer = Writer::from_file(path)?;
-    writer.resume(reader.key(), reader.ends_in_mark())?;
+    writer.resume(reader.key(), reader.ends_in_proof())?;
     Ok((writer, count))
 }
 
@@ -762,6 +762,40 @@ fn recovered_journal_without_guards_is_marked() -> crate::Result<()> {
             &format!("missing sector {sector:?}"),
         )?;
     }
+    Ok(())
+}
+
+/// The mark that ends a sealed journal is written before its sync. If the next journal was not
+/// created, nothing proves that the sync happened, so recovery adds a mark that does.
+#[test]
+fn mark_of_an_unfinished_rotation_proves_nothing() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let mut writer = Writer::create_new(&path)?;
+    let batch = writer.write_raw(1, b"a", &noise(5_000), ValueType::Value, 100)?;
+    writer.rotate()?;
+    drop(writer);
+    std::fs::remove_file(folder.path().join("1.jnl"))?;
+
+    let (writer, count) = resume(&path)?;
+    assert_eq!(1, count);
+    drop(writer);
+
+    // The first mark, the batch, the mark of the rotation and the one of the recovery
+    let bytes = std::fs::read(&path)?;
+    assert_eq!(MARK_BYTES + batch + 2 * MARK_BYTES, bytes.len());
+
+    let mut work = usize::MAX;
+    let guard = |at: usize, work: &mut usize| {
+        check_batch(&bytes[at..], work)
+            .expect("should be intact")
+            .guard
+            .expect("should have a guard")
+    };
+    let rotation = guard(MARK_BYTES + batch, &mut work);
+    assert!(rotation.synced < rotation.position);
+    let recovery = guard(2 * MARK_BYTES + batch, &mut work);
+    assert_eq!(recovery.position, recovery.synced);
     Ok(())
 }
 

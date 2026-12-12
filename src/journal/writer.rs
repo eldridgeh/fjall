@@ -273,16 +273,16 @@ impl Writer {
 
     /// Goes on with a journal that was read to its end, and synced.
     ///
-    /// `key` is the key of the journal, if one was found. Unless the journal ends in a mark, one is
-    /// written: the batches before it were recovered, so they are never taken for an unfinished
-    /// write after this.
-    pub(crate) fn resume(&mut self, key: Option<u64>, ends_in_mark: bool) -> crate::Result<()> {
+    /// `key` is the key of the journal, if one was found. Unless the journal ends in a mark that
+    /// proves that all of it was synced, one is written: the batches before it were recovered, so
+    /// they are never taken for an unfinished write after this.
+    pub(crate) fn resume(&mut self, key: Option<u64>, ends_in_proof: bool) -> crate::Result<()> {
         if let Some(key) = key {
             self.key = key;
         }
-        self.is_key_current = ends_in_mark;
+        self.is_key_current = ends_in_proof;
 
-        if !ends_in_mark {
+        if !ends_in_proof {
             self.write_key()?;
         }
         Ok(())

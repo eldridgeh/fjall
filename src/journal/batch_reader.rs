@@ -74,8 +74,11 @@ pub struct JournalBatchReader {
     /// Whether the last intact batch has a guard
     is_key_current: bool,
 
-    /// Whether the last intact batch is a mark
-    ends_in_mark: bool,
+    /// Whether the last intact batch is a mark that proves that everything before it was synced
+    ///
+    /// The mark that ends a sealed journal does not: it is written before the sync. Only the next
+    /// journal proves that, and it does not exist if the process stopped in between.
+    ends_in_proof: bool,
 
     is_finished: bool,
 }
@@ -88,7 +91,7 @@ impl JournalBatchReader {
             last_valid_pos: 0,
             key: None,
             is_key_current: false,
-            ends_in_mark: false,
+            ends_in_proof: false,
             is_finished: false,
         }
     }
@@ -98,9 +101,9 @@ impl JournalBatchReader {
         self.key
     }
 
-    /// Whether the last intact batch is a mark.
-    pub(crate) fn ends_in_mark(&self) -> bool {
-        self.ends_in_mark
+    /// Whether the journal ends in a mark that proves that everything before it was synced.
+    pub(crate) fn ends_in_proof(&self) -> bool {
+        self.ends_in_proof
     }
 
     fn read_entry(&mut self, hasher: &mut Xxh3) -> Result<Entry, Stop> {
@@ -171,9 +174,10 @@ impl JournalBatchReader {
         self.is_key_current = guard.is_some();
         self.key = guard.map(|guard| guard.key).or(self.key);
 
-        self.ends_in_mark = guard.is_some() && item_count == 1;
+        self.ends_in_proof = false;
 
-        if self.ends_in_mark {
+        if let Some(guard) = guard.filter(|_| item_count == 1) {
+            self.ends_in_proof = guard.synced == guard.position;
             return Err(Stop::Mark);
         }
 

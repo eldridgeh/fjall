@@ -130,7 +130,7 @@ impl Journal {
     /// Goes on writing after what `reader` read, once it is finished.
     pub fn resume(&self, reader: &JournalBatchReader) -> crate::Result<()> {
         self.get_writer()?
-            .resume(reader.key(), reader.ends_in_mark())
+            .resume(reader.key(), reader.ends_in_proof())
     }
 
     /// Persists the journal.

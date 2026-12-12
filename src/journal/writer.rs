@@ -58,6 +58,9 @@ pub struct Writer {
     /// and nothing is reported as synced until the database is opened again.
     is_broken: bool,
 
+    /// Whether the journal was synced since the lock was taken, see `WriterLock`
+    has_synced: bool,
+
     /// Where the next test fault happens
     #[cfg(test)]
     pub(crate) fault: Option<Fault>,
@@ -81,6 +84,8 @@ pub enum Fault {
     SyncMark,
     /// The next journal is created, but its folder is not synced
     Rotate,
+    /// The next write or sync panics
+    Panic,
 }
 
 /// The persist mode allows setting the durability guarantee of previous writes
@@ -124,6 +129,11 @@ impl Writer {
         Ok(())
     }
 
+    /// Returns whether the journal was synced since this was called the last time.
+    pub(crate) fn take_has_synced(&mut self) -> bool {
+        std::mem::take(&mut self.has_synced)
+    }
+
     /// Leaves the journal as if the process was killed: what was not handed to the operating
     /// system is gone, and nothing is synced.
     #[cfg(test)]
@@ -148,6 +158,11 @@ impl Writer {
             return Err(std::io::Error::other(format!("test fault: {at:?}")));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn panic_at_fault(&mut self) {
+        assert!(self.fail_at(Fault::Panic).is_ok(), "test fault: panic");
     }
 
     /// Seals this journal and goes on with the next one.
@@ -250,6 +265,7 @@ impl Writer {
             key: new_key()?,
             is_sync_unmarked: false,
             is_broken: false,
+            has_synced: false,
             #[cfg(test)]
             fault: None,
             compression: CompressionType::None,
@@ -286,6 +302,7 @@ impl Writer {
             key: new_key()?,
             is_sync_unmarked: false,
             is_broken: false,
+            has_synced: false,
             #[cfg(test)]
             fault: None,
             compression: CompressionType::None,
@@ -370,6 +387,11 @@ impl Writer {
 
     /// Syncs the file, as far as the bytes in it are known to the operating system.
     fn sync(&mut self, mode: PersistMode) -> std::io::Result<()> {
+        self.has_synced = true;
+
+        #[cfg(test)]
+        self.panic_at_fault();
+
         #[cfg(test)]
         if let Err(e) = self.fail_at(Fault::Sync) {
             crate::test_disk::sync_failed(&self.path);
@@ -411,6 +433,9 @@ impl Writer {
     fn write_buf(&mut self) -> std::io::Result<usize> {
         let len = self.buf.len();
         self.is_buffer_dirty = true;
+
+        #[cfg(test)]
+        self.panic_at_fault();
 
         #[cfg(test)]
         if self.fault == Some(Fault::Write) {

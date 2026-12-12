@@ -34,6 +34,8 @@ xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 lz4_flex = { version = "0.13.0", optional = true }
 flume = { version = "0.12.0", default-features = false }
 getrandom = "0.4.1"
+# Not 0.13, whose locks are no longer fair by themselves
+parking_lot = "0.12.5"
 
 [dev-dependencies]
 # The last release whose journals have no batch guards, to test compatibility in both directions

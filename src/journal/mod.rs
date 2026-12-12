@@ -7,6 +7,7 @@ mod discarded;
 pub mod entry;
 pub mod error;
 mod guard;
+pub mod lock;
 pub mod manager;
 pub mod reader;
 mod recovery;
@@ -15,6 +16,8 @@ pub mod writer;
 
 #[cfg(test)]
 mod discarded_test;
+#[cfg(test)]
+mod lock_test;
 #[cfg(test)]
 mod power_loss_test;
 #[cfg(test)]
@@ -27,13 +30,11 @@ mod writer_test;
 use self::writer::PersistMode;
 use crate::file::fsync_directory;
 use batch_reader::{JournalBatchReader, JournalState};
+use lock::{WriterGuard, WriterLock};
 use lsm_tree::CompressionType;
 use reader::JournalReader;
 use recovery::{recover_journals, RecoveryResult};
-use std::{
-    path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
-};
+use std::path::{Path, PathBuf};
 use writer::Writer;
 
 pub use discarded::FOLDER as DISCARDED_FOLDER;
@@ -45,7 +46,7 @@ pub fn is_new(path: &Path) -> crate::Result<bool> {
 }
 
 pub struct Journal {
-    writer: Mutex<Writer>,
+    writer: WriterLock,
 }
 
 impl std::fmt::Debug for Journal {
@@ -80,16 +81,15 @@ impl Drop for Journal {
 
 impl Journal {
     pub fn with_compression(self, comp: CompressionType, threshold: usize) -> Self {
-        {
-            let mut writer = self.writer.lock().expect("lock is poisoned");
-            writer.set_compression(comp, threshold);
-        }
+        self.get_writer()
+            .expect("lock is poisoned")
+            .set_compression(comp, threshold);
         self
     }
 
     fn from_file<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
         Ok(Self {
-            writer: Mutex::new(Writer::from_file(path)?),
+            writer: WriterLock::new(Writer::from_file(path)?),
         })
     }
 
@@ -115,7 +115,7 @@ impl Journal {
         crate::drop::increment_drop_counter();
 
         Ok(Self {
-            writer: Mutex::new(writer),
+            writer: WriterLock::new(writer),
         })
     }
 
@@ -124,16 +124,13 @@ impl Journal {
     /// # Errors
     ///
     /// Returns an error if the journal writer is poisoned.
-    pub(crate) fn get_writer(&self) -> crate::Result<MutexGuard<'_, Writer>> {
-        self.writer.lock().map_err(|_| crate::Error::Poisoned)
+    pub(crate) fn get_writer(&self) -> crate::Result<WriterGuard<'_>> {
+        self.writer.lock()
     }
 
     #[cfg(test)]
     pub(crate) fn is_locked(&self) -> bool {
-        matches!(
-            self.writer.try_lock(),
-            Err(std::sync::TryLockError::WouldBlock),
-        )
+        self.writer.is_locked()
     }
 
     pub fn path(&self) -> crate::Result<PathBuf> {

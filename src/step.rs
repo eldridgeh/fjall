@@ -29,6 +29,8 @@ pub enum Step {
     // Creating or deleting a keyspace
     #[cfg(test)]
     MetaKeyspaceMaintenance,
+    #[cfg(test)]
+    DeletionHasJournal,
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use crate::{
     file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
     flush::Task as FlushTask,
     ingestion::Ingestion,
+    journal::lock::WriterGuard,
     locked_file::LockedFileGuard,
     poison::PoisonSignal,
     stats::Stats,
@@ -30,7 +31,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, MutexGuard,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -313,10 +314,7 @@ impl Keyspace {
     ///
     /// All that is in them has to be synced in the journal: the caller must have synced it, and
     /// still hold its lock, so that none was sealed since.
-    pub(crate) fn synced_memtables(
-        &self,
-        _journal_writer: &MutexGuard<'_, crate::journal::writer::Writer>,
-    ) -> Vec<Arc<Memtable>> {
+    pub(crate) fn synced_memtables(&self, _journal_writer: &WriterGuard<'_>) -> Vec<Arc<Memtable>> {
         self.sealed_memtables.all()
     }
 
@@ -865,7 +863,7 @@ impl Keyspace {
     /// so no write can land in a memtable after it was sealed.
     pub(crate) fn flush_inner(
         &self,
-        journal_writer: &mut MutexGuard<'_, crate::journal::writer::Writer>,
+        journal_writer: &mut WriterGuard<'_>,
         rotate: bool,
     ) -> crate::Result<()> {
         if rotate {
@@ -902,7 +900,7 @@ impl Keyspace {
 
     pub(crate) fn inner_rotate_memtable(
         &self,
-        journal_writer: MutexGuard<'_, crate::journal::writer::Writer>,
+        journal_writer: WriterGuard<'_>,
         memtable_id: MemtableId,
     ) -> crate::Result<bool> {
         log::debug!("Rotating keyspace {:?}", self.name);

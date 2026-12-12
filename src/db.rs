@@ -432,6 +432,9 @@ impl Database {
         let changes = self.meta_keyspace.lock_changes();
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
+        #[cfg(test)]
+        crate::step::reached(Step::DeletionHasJournal);
+
         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
         if self.is_poisoned.is_poisoned() {
             return Err(crate::Error::Poisoned);

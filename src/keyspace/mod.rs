@@ -21,14 +21,14 @@ use crate::{
     worker_pool::WorkerMessage,
     Database, Guard, Iter,
 };
-use lsm_tree::{AbstractTree, AnyTree, SeqNo, UserKey, UserValue};
+use lsm_tree::{AbstractTree, AnyTree, Memtable, SeqNo, UserKey, UserValue};
 use options::CreateOptions;
 use std::{
     ops::RangeBounds,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, MutexGuard,
+        Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -83,6 +83,11 @@ pub struct KeyspaceInner {
     /// LSM-tree wrapper
     #[doc(hidden)]
     pub tree: AnyTree,
+
+    /// The sealed memtables of the tree, oldest first
+    ///
+    /// The tree does not hand them out, but a flush has to choose between them.
+    pub(crate) sealed_memtables: Mutex<Vec<Arc<Memtable>>>,
 
     pub(crate) supervisor: Supervisor,
 
@@ -256,16 +261,16 @@ impl Keyspace {
                 self.is_poisoned.poison();
             })?;
 
-        if !self.config.manual_journal_persist {
-            journal_writer
-                .persist(crate::PersistMode::Buffer)
-                .inspect_err(|e| {
-                    log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
-                    self.is_poisoned.poison();
-                })?;
-        }
+        // IMPORTANT: This removes tables at once, which a power loss does not undo. The writes
+        // before it, to other keyspaces too, must not be lost then.
+        journal_writer
+            .persist(crate::PersistMode::SyncAll)
+            .inspect_err(|e| {
+                log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
+                self.is_poisoned.poison();
+            })?;
 
-        self.tree.clear().inspect_err(|_| {
+        self.clear_tree().inspect_err(|_| {
             self.is_poisoned.poison();
         })?;
 
@@ -275,6 +280,57 @@ impl Keyspace {
             .publish_version_upgrades(&self.supervisor.seqno);
 
         Ok(())
+    }
+
+    /// Seals the active memtable.
+    ///
+    /// The caller must hold the journal lock, so that no write is going on.
+    pub(crate) fn seal_memtable(&self) -> Option<Arc<Memtable>> {
+        let memtable = self.tree.rotate_memtable()?;
+        self.lock_sealed_memtables().push(memtable.clone());
+        Some(memtable)
+    }
+
+    /// Returns the memtables that can be flushed.
+    ///
+    /// All that is in them has to be synced in the journal: the caller must have synced it, and
+    /// still hold its lock, so that none was sealed since.
+    pub(crate) fn synced_memtables(
+        &self,
+        _journal_writer: &MutexGuard<'_, crate::journal::writer::Writer>,
+    ) -> Vec<Arc<Memtable>> {
+        self.lock_sealed_memtables().clone()
+    }
+
+    /// Returns those of `memtables` that were not flushed or cleared yet.
+    pub(crate) fn still_sealed(&self, memtables: &[Arc<Memtable>]) -> Vec<Arc<Memtable>> {
+        let sealed = self.lock_sealed_memtables();
+        memtables
+            .iter()
+            .filter(|memtable| sealed.iter().any(|sealed| sealed.id() == memtable.id()))
+            .cloned()
+            .collect()
+    }
+
+    /// Removes memtables that are not in the tree any more.
+    pub(crate) fn forget_sealed(&self, memtables: &[Arc<Memtable>]) {
+        self.lock_sealed_memtables().retain(|sealed| {
+            memtables
+                .iter()
+                .all(|memtable| memtable.id() != sealed.id())
+        });
+    }
+
+    /// Removes all tables and memtables.
+    pub(crate) fn clear_tree(&self) -> crate::Result<()> {
+        self.tree.clear()?;
+        self.lock_sealed_memtables().clear();
+        Ok(())
+    }
+
+    #[expect(clippy::expect_used)]
+    pub(crate) fn lock_sealed_memtables(&self) -> MutexGuard<'_, Vec<Arc<Memtable>>> {
+        self.sealed_memtables.lock().expect("lock is poisoned")
     }
 
     /// Returns the number of blob bytes on disk that are not referenced.
@@ -319,6 +375,7 @@ impl Keyspace {
             name,
             tree,
             config,
+            sealed_memtables: Mutex::default(),
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
             is_deleted: AtomicBool::default(),
@@ -370,6 +427,7 @@ impl Keyspace {
             name,
             config,
             tree,
+            sealed_memtables: Mutex::default(),
             is_deleted: AtomicBool::default(),
             is_poisoned: db.is_poisoned.clone(),
             stats: db.stats.clone(),
@@ -762,19 +820,17 @@ impl Keyspace {
         rotate: bool,
     ) -> crate::Result<()> {
         if rotate {
-            self.tree.rotate_memtable();
+            self.seal_memtable();
         }
 
         // NOTE: Same as the flush worker, see https://github.com/fjall-rs/fjall/issues/329
         journal_writer.persist(crate::PersistMode::SyncAll)?;
 
         crate::flush::worker::run(
-            &FlushTask {
-                keyspace: self.clone(),
-            },
+            self,
+            &self.synced_memtables(journal_writer),
             &self.supervisor.write_buffer_size,
             &self.supervisor.snapshot_tracker,
-            &self.stats,
         )?;
 
         #[expect(clippy::expect_used)]
@@ -807,7 +863,7 @@ impl Keyspace {
         }
 
         // Rotate memtable
-        let Some(_) = self.tree.rotate_memtable() else {
+        let Some(_) = self.seal_memtable() else {
             log::debug!("Got no sealed memtable, someone beat us to it");
             return Ok(false);
         };

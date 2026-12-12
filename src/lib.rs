@@ -110,6 +110,10 @@ mod locked_file;
 mod meta_keyspace;
 mod path;
 mod poison;
+
+#[cfg(test)]
+mod power_loss_test;
+
 mod readable;
 mod recovery;
 mod snapshot;

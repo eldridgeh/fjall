@@ -227,7 +227,7 @@ pub fn recover_sealed_memtables(
                         lsn: batch.seqno,
                     });
 
-                handle.tree.clear().inspect_err(|e| {
+                handle.clear_tree().inspect_err(|e| {
                     log::error!("Keyspace clear failed during recovery: {e}");
                 })?;
 
@@ -254,8 +254,12 @@ pub fn recover_sealed_memtables(
                     wm.keyspace.name,
                 );
 
-                tree.clear_active_memtable();
-            } else if let Some(sealed_memtable) = tree.rotate_memtable() {
+                if !tree.active_memtable().is_empty() {
+                    // NOTE: This removes the sealed memtables too
+                    tree.clear_active_memtable();
+                    wm.keyspace.lock_sealed_memtables().clear();
+                }
+            } else if let Some(sealed_memtable) = wm.keyspace.seal_memtable() {
                 log::trace!("Sealed active memtable of keyspace {:?}", wm.keyspace.name);
 
                 assert_eq!(

@@ -1,0 +1,181 @@
+//! A power loss keeps a batch in all keyspaces or in none, whatever writes it to tables.
+
+use crate::{
+    flush::worker::run as run_flush, test_disk, worker_pool::sync_for_flush, AbstractTree,
+    Database, Keyspace, KeyspaceCreateOptions,
+};
+use std::path::Path;
+use test_log::test;
+
+struct Fixture {
+    folder: tempfile::TempDir,
+    db: Database,
+    a: Keyspace,
+    b: Keyspace,
+}
+
+impl Fixture {
+    /// Without workers, so that the tests decide when something is flushed
+    fn new() -> crate::Result<Self> {
+        let folder = tempfile::tempdir()?;
+        test_disk::start();
+        let db = Database::builder(folder.path().join("db"))
+            .worker_threads_unchecked(0)
+            .open()?;
+        let a = db.keyspace("a", KeyspaceCreateOptions::default)?;
+        let b = db.keyspace("b", KeyspaceCreateOptions::default)?;
+        Ok(Self { folder, db, a, b })
+    }
+
+    /// Writes the same value to both keyspaces, without a sync.
+    fn write(&self, value: &str) -> crate::Result<()> {
+        let mut batch = self.db.batch();
+        batch.insert(&self.a, "key", value);
+        batch.insert(&self.b, "key", value);
+        batch.commit()
+    }
+
+    fn flush(&self, keyspace: &Keyspace) -> crate::Result<()> {
+        keyspace.rotate_memtable()?;
+        let synced = sync_for_flush(&self.db.supervisor, keyspace)?;
+        self.run_flush(keyspace, &synced)
+    }
+
+    fn run_flush(
+        &self,
+        keyspace: &Keyspace,
+        synced: &[std::sync::Arc<lsm_tree::Memtable>],
+    ) -> crate::Result<()> {
+        run_flush(
+            keyspace,
+            synced,
+            &self.db.supervisor.write_buffer_size,
+            &self.db.supervisor.snapshot_tracker,
+        )
+    }
+
+    /// Loses power, and returns what both keyspaces hold after the next start.
+    ///
+    /// Nothing that was not synced reached the disk.
+    fn after_power_loss(self) -> crate::Result<(Option<String>, Option<String>)> {
+        let from = self.folder.path().join("db");
+        let to = self.folder.path().join("after");
+        test_disk::lose_power(&from, || false);
+        copy(&from, &to)?;
+
+        let db = Database::builder(&to).open()?;
+        let get = |name: &str| -> crate::Result<_> {
+            let value = db
+                .keyspace(name, KeyspaceCreateOptions::default)?
+                .get("key")?;
+            Ok(value.map(|value| String::from_utf8_lossy(&value).to_string()))
+        };
+        Ok((get("a")?, get("b")?))
+    }
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for dirent in std::fs::read_dir(from)? {
+        let dirent = dirent?;
+        let target = to.join(dirent.file_name());
+        if dirent.file_type()?.is_dir() {
+            copy(&dirent.path(), &target)?;
+        } else if dirent.file_name() == crate::file::LOCK_FILE {
+            // Cannot be read while it is locked on Windows
+            std::fs::File::create(target)?;
+        } else {
+            std::fs::copy(dirent.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn some(value: &str) -> Option<String> {
+    Some(value.to_string())
+}
+
+/// While a worker is between the sync of the journal and the flush, a batch is written and another
+/// worker seals the memtable it is in.
+#[test]
+fn flush_does_not_write_what_is_not_synced() -> crate::Result<()> {
+    for flush_again in [false, true] {
+        let fixture = Fixture::new()?;
+        fixture.write("first")?;
+        fixture.a.rotate_memtable()?;
+        let synced = sync_for_flush(&fixture.db.supervisor, &fixture.a)?;
+
+        fixture.write("second")?;
+        fixture.a.rotate_memtable()?;
+        fixture.run_flush(&fixture.a, &synced)?;
+        assert_eq!(1, fixture.a.tree.sealed_memtable_count());
+
+        if flush_again {
+            let synced = sync_for_flush(&fixture.db.supervisor, &fixture.a)?;
+            fixture.run_flush(&fixture.a, &synced)?;
+            assert_eq!(0, fixture.a.tree.sealed_memtable_count());
+
+            // Flushed already
+            let before = fixture.db.write_buffer_size();
+            fixture.run_flush(&fixture.a, &synced)?;
+            assert_eq!(before, fixture.db.write_buffer_size());
+            assert_eq!(2, fixture.a.tree.table_count());
+        }
+
+        let expected = if flush_again { "second" } else { "first" };
+        assert_eq!(
+            (some(expected), some(expected)),
+            fixture.after_power_loss()?
+        );
+    }
+    Ok(())
+}
+
+/// `clear` removes tables at once, so what was written before it has to be synced.
+#[test]
+fn clear_does_not_outrun_the_journal() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write("first")?;
+    fixture.flush(&fixture.a)?;
+    fixture.flush(&fixture.b)?;
+
+    // The first batch is only in tables
+    {
+        let supervisor = &fixture.db.supervisor;
+        let mut journal_writer = supervisor.journal.get_writer()?;
+        let watermarks =
+            supervisor.build_seqno_map(&supervisor.keyspaces.read().expect("lock is poisoned"));
+        let mut journal_manager = supervisor
+            .journal_manager
+            .write()
+            .expect("lock is poisoned");
+        journal_manager.rotate_journal(&mut journal_writer, watermarks)?;
+        journal_manager.maintenance()?;
+    }
+    assert_eq!(1, fixture.db.journal_count());
+
+    fixture.write("second")?;
+    fixture.a.clear()?;
+
+    assert_eq!((None, some("second")), fixture.after_power_loss()?);
+    Ok(())
+}
+
+/// An ingestion writes the memtables to tables first, so what is in them has to be synced.
+#[test]
+fn ingestion_does_not_outrun_the_journal() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write("first")?;
+    fixture.db.persist(crate::PersistMode::SyncAll)?;
+    fixture.write("second")?;
+
+    let mut ingestion = fixture.a.start_ingestion()?;
+    ingestion.write("other", "value")?;
+    ingestion.finish()?;
+
+    assert_eq!(
+        (some("second"), some("second")),
+        fixture.after_power_loss()?,
+    );
+    Ok(())
+}

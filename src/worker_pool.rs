@@ -6,7 +6,7 @@ use crate::{
     compaction::worker::run as run_compaction, flush::worker::run as run_flush, poison::PoisonDart,
     stats::Stats, supervisor::Supervisor, Keyspace,
 };
-use lsm_tree::MemtableId;
+use lsm_tree::{Memtable, MemtableId};
 use std::{
     borrow::Cow,
     sync::{
@@ -166,6 +166,47 @@ struct WorkerState {
     stats: Arc<Stats>,
 }
 
+/// Syncs the journal, or rotates it, which syncs it too, and returns the memtables of `keyspace`
+/// that can be flushed after that.
+pub fn sync_for_flush(
+    supervisor: &Supervisor,
+    keyspace: &Keyspace,
+) -> crate::Result<Vec<Arc<Memtable>>> {
+    log::trace!("acquiring journal lock to maybe rotate journal");
+    let mut journal_writer = supervisor.journal.get_writer()?;
+
+    if journal_writer.pos()? > 64_000_000 {
+        #[expect(clippy::expect_used)]
+        let mut journal_manager = supervisor
+            .journal_manager
+            .write()
+            .expect("lock is poisoned");
+
+        let seqno_map = {
+            #[expect(clippy::expect_used)]
+            let keyspaces = supervisor.keyspaces.write().expect("lock is poisoned");
+
+            supervisor.build_seqno_map(&keyspaces)
+        };
+
+        journal_manager.rotate_journal(&mut journal_writer, seqno_map)?;
+
+        if journal_manager.disk_space_used() >= supervisor.db_config.max_journaling_size_in_bytes {
+            let stragglers = journal_manager.get_keyspaces_to_flush_for_oldest_journal_eviction();
+
+            for keyspace in stragglers {
+                log::info!("Rotating {:?} to try to reduce journal size", keyspace.name);
+                keyspace.request_rotation();
+            }
+        }
+    } else {
+        // https://github.com/fjall-rs/fjall/issues/329
+        journal_writer.persist(crate::PersistMode::SyncAll)?;
+    }
+
+    Ok(keyspace.synced_memtables(&journal_writer))
+}
+
 fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
     let Ok(item) = ctx.rx.recv() else {
         return Ok(true);
@@ -188,52 +229,13 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
             };
             let task = &dequeued.task;
 
-            {
-                log::trace!("acquiring journal lock to maybe rotate journal");
-                let mut journal_writer = ctx.supervisor.journal.get_writer()?;
-
-                if journal_writer.pos()? > 64_000_000 {
-                    #[expect(clippy::expect_used)]
-                    let mut journal_manager = ctx
-                        .supervisor
-                        .journal_manager
-                        .write()
-                        .expect("lock is poisoned");
-
-                    let seqno_map = {
-                        #[expect(clippy::expect_used)]
-                        let keyspaces = ctx.supervisor.keyspaces.write().expect("lock is poisoned");
-
-                        ctx.supervisor.build_seqno_map(&keyspaces)
-                    };
-
-                    journal_manager.rotate_journal(&mut journal_writer, seqno_map)?;
-
-                    if journal_manager.disk_space_used()
-                        >= ctx.supervisor.db_config.max_journaling_size_in_bytes
-                    {
-                        let stragglers =
-                            journal_manager.get_keyspaces_to_flush_for_oldest_journal_eviction();
-
-                        for keyspace in stragglers {
-                            log::info!(
-                                "Rotating {:?} to try to reduce journal size",
-                                keyspace.name,
-                            );
-                            keyspace.request_rotation();
-                        }
-                    }
-                } else {
-                    // https://github.com/fjall-rs/fjall/issues/329
-                    journal_writer.persist(crate::PersistMode::SyncAll)?;
-                }
-            }
+            let synced = sync_for_flush(&ctx.supervisor, &task.keyspace)?;
 
             run_flush(
-                task,
+                &task.keyspace,
+                &synced,
                 &ctx.supervisor.write_buffer_size,
                 &ctx.supervisor.snapshot_tracker,
-                &ctx.stats,
             )?;
 
             for _ in 0..ctx.pool_size {

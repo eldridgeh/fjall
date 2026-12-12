@@ -775,7 +775,7 @@ impl Database {
                             continue;
                         };
 
-                        keyspace.tree.clear().ok();
+                        keyspace.clear_tree().ok();
 
                         persisted_seqnos.remove(keyspace_id);
                     }

@@ -3,7 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use crate::{worker_pool::WorkerMessage, Keyspace};
-use lsm_tree::{AnyIngestion, UserKey, UserValue};
+use lsm_tree::{AbstractTree, AnyIngestion, UserKey, UserValue};
 
 pub struct Ingestion<'a> {
     keyspace: &'a Keyspace,
@@ -49,11 +49,20 @@ impl<'a> Ingestion<'a> {
         // -----------------
         // |
         // insert seqno=1
-        let _journal_lock = self.keyspace.supervisor.journal.get_writer()?;
+        let mut journal_writer = self.keyspace.supervisor.journal.get_writer()?;
+
+        // IMPORTANT: This writes the memtables to tables too, so what is in them has to be synced,
+        // see `flush::worker::run`
+        journal_writer.persist(crate::PersistMode::SyncAll)?;
 
         self.inner
             .finish()
             .inspect(|()| {
+                // It does nothing if nothing was ingested
+                if self.keyspace.tree.sealed_memtable_count() == 0 {
+                    self.keyspace.lock_sealed_memtables().clear();
+                }
+
                 self.keyspace
                     .supervisor
                     .snapshot_tracker

@@ -3,40 +3,226 @@
 // (found in the LICENSE-* files in the repository)
 
 use crate::{
-    flush::Task, snapshot_tracker::SnapshotTracker, stats::Stats,
-    write_buffer_manager::WriteBufferManager,
+    snapshot_tracker::SnapshotTracker, write_buffer_manager::WriteBufferManager, Keyspace,
 };
-use lsm_tree::AbstractTree;
+use lsm_tree::{merge::Merger, AbstractTree, AnyTree, InternalValue, Memtable, SeqNo, ValueType};
+use std::{iter::Peekable, sync::Arc};
 
-/// Runs flush logic.
+/// Writes sealed memtables of a keyspace to tables.
+///
+/// `synced` are the memtables to write, from [`Keyspace::synced_memtables`]. Others may have been
+/// sealed since, with writes that are not synced in the journal yet. If those were written to a
+/// table, a power loss could keep one part of a batch, in the table, and lose the parts in other
+/// keyspaces with the journal.
 pub fn run(
-    task: &Task,
+    keyspace: &Keyspace,
+    synced: &[Arc<Memtable>],
     write_buffer_manager: &WriteBufferManager,
     snapshot_tracker: &SnapshotTracker,
-    _stats: &Stats,
 ) -> crate::Result<()> {
-    log::debug!("Flushing keyspace {:?}", task.keyspace.name);
+    log::debug!("Flushing keyspace {:?}", keyspace.name);
 
     let gc_watermark = snapshot_tracker.get_seqno_safe_to_gc();
 
-    let flush_lock = task.keyspace.tree.get_flush_lock();
+    let flush_lock = keyspace.tree.get_flush_lock();
 
-    match task
-        .keyspace
-        .tree
-        .flush(&flush_lock, gc_watermark)
-        .inspect_err(|e| {
-            log::error!("Flush error: {e:?}");
-        })? {
-        Some(flushed_bytes) => {
-            write_buffer_manager.free(flushed_bytes);
+    // Another flush may have written some of them, while this one waited for the lock
+    let memtables = keyspace.still_sealed(synced);
 
-            log::debug!("Flush completed");
-        }
-        None => {
-            log::trace!("Flush did not return a table");
-        }
+    if memtables.is_empty() {
+        log::trace!("Nothing to flush");
+        return Ok(());
+    }
+
+    let flushed_bytes = memtables.iter().map(|memtable| memtable.size()).sum();
+
+    flush_memtables(&keyspace.tree, &memtables, gc_watermark).inspect_err(|e| {
+        log::error!("Flush error: {e:?}");
+    })?;
+
+    keyspace.forget_sealed(&memtables);
+    drop(flush_lock);
+
+    write_buffer_manager.free(flushed_bytes);
+
+    log::debug!("Flush completed");
+
+    Ok(())
+}
+
+/// Same as [`AbstractTree::flush`], but for some of the sealed memtables instead of all.
+///
+/// They have to be the oldest ones, in the order in which they were sealed. The caller has to hold
+/// the flush lock of the tree.
+fn flush_memtables(
+    tree: &AnyTree,
+    memtables: &[Arc<Memtable>],
+    gc_watermark: SeqNo,
+) -> crate::Result<()> {
+    let ids = memtables
+        .iter()
+        .map(|memtable| memtable.id())
+        .collect::<Vec<_>>();
+
+    let merger = Merger::new(
+        memtables
+            .iter()
+            .map(|memtable| memtable.iter().map(Ok))
+            .collect::<Vec<_>>(),
+    );
+    let stream = LiveVersions::new(merger, gc_watermark);
+
+    if let Some((tables, blob_files)) = tree.flush_to_tables(stream)? {
+        tree.register_tables(&tables, blob_files.as_deref(), None, &ids, gc_watermark)?;
     }
 
     Ok(())
+}
+
+/// Leaves out the versions of a key that no snapshot can read any more.
+///
+/// Does what `CompactionStream` does in lsm-tree for a flush, which is not exported.
+struct LiveVersions<I: Iterator<Item = lsm_tree::Result<InternalValue>>> {
+    /// Sorted by key, and from the newest to the oldest version of each
+    inner: Peekable<I>,
+
+    /// Of the versions below this seqno, only the newest one can be read
+    gc_watermark: SeqNo,
+}
+
+impl<I: Iterator<Item = lsm_tree::Result<InternalValue>>> LiveVersions<I> {
+    fn new(inner: I, gc_watermark: SeqNo) -> Self {
+        Self {
+            inner: inner.peekable(),
+            gc_watermark,
+        }
+    }
+}
+
+impl<I: Iterator<Item = lsm_tree::Result<InternalValue>>> Iterator for LiveVersions<I> {
+    type Item = lsm_tree::Result<InternalValue>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let head = match self.inner.next()? {
+                Ok(head) => head,
+                Err(e) => return Some(Err(e)),
+            };
+
+            let is_head = |next: &InternalValue| next.key.user_key == head.key.user_key;
+
+            // An error is returned by the next call
+            let Some(Ok(next)) = self.inner.peek() else {
+                return Some(Ok(head));
+            };
+
+            if !is_head(next) || next.key.seqno >= self.gc_watermark {
+                return Some(Ok(head));
+            }
+
+            // No open snapshot needs the next version any more, nor the ones before it
+            let is_removed_for_good = head.key.value_type == ValueType::WeakTombstone
+                && next.key.value_type == ValueType::Value;
+
+            while let Some(item) = self
+                .inner
+                .next_if(|item| item.as_ref().map_or(true, is_head))
+            {
+                if let Err(e) = item {
+                    return Some(Err(e));
+                }
+            }
+
+            if !is_removed_for_good {
+                return Some(Ok(head));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsm_tree::SequenceNumberCounter;
+    use test_log::test;
+
+    /// Writes random versions of a few keys to two trees, and flushes one with lsm-tree.
+    #[test]
+    fn flush_memtables_is_the_same_as_in_lsm_tree() -> crate::Result<()> {
+        for seed in 1..=60_u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut random = move |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 8) % bound
+            };
+
+            let folder = tempfile::tempdir()?;
+            let trees = ["ours", "lsm-tree"].map(|name| {
+                lsm_tree::Config::new(
+                    folder.path().join(name),
+                    SequenceNumberCounter::default(),
+                    SequenceNumberCounter::default(),
+                )
+                .open()
+                .expect("should open tree")
+            });
+            let [ours, theirs] = &trees;
+
+            let mut sealed = vec![];
+            let count = 1 + random(80);
+
+            for seqno in 0..count {
+                let key = vec![b'a' + random(5) as u8];
+                let kind = random(4);
+                for tree in &trees {
+                    match kind {
+                        0 => tree.remove(key.clone(), seqno),
+                        1 => tree.remove_weak(key.clone(), seqno),
+                        _ => tree.insert(key.clone(), seqno.to_be_bytes(), seqno),
+                    };
+                }
+                if random(20) == 0 || seqno + 1 == count {
+                    sealed.extend(ours.rotate_memtable());
+                    theirs.rotate_memtable();
+                }
+            }
+
+            let gc_watermark = random(count + 2);
+            {
+                let _lock = ours.get_flush_lock();
+                flush_memtables(ours, &sealed, gc_watermark)?;
+            }
+            let lock = theirs.get_flush_lock();
+            theirs.flush(&lock, gc_watermark)?;
+
+            assert_eq!(0, ours.sealed_memtable_count());
+            assert_eq!(
+                theirs.approximate_len(),
+                ours.approximate_len(),
+                "seed {seed}"
+            );
+            assert_eq!(
+                theirs.tombstone_count(),
+                ours.tombstone_count(),
+                "seed {seed}"
+            );
+            assert_eq!(
+                theirs.weak_tombstone_count(),
+                ours.weak_tombstone_count(),
+                "seed {seed}",
+            );
+            for seqno in gc_watermark..=count {
+                for key in b'a'..=b'e' {
+                    assert_eq!(
+                        theirs.get([key], seqno)?,
+                        ours.get([key], seqno)?,
+                        "seed {seed}, key {key}, seqno {seqno}",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }

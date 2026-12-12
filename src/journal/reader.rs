@@ -115,7 +115,8 @@ impl JournalReader {
         }
 
         self.reader.seek(SeekFrom::Start(start))?;
-        let mut tail = Vec::new();
+        let mut tail =
+            Vec::with_capacity(usize::try_from(end - start).map_err(std::io::Error::other)?);
         self.reader
             .by_ref()
             .take(end - start)

@@ -6,7 +6,7 @@ use super::{
     entry::END_BYTES,
     guard::Guard,
     reader::JournalReader,
-    tail::{self, Tail},
+    tail::{self, Tail, Verdict},
 };
 use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
 use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
@@ -41,8 +41,8 @@ enum Stop {
     /// Reading failed, which says nothing about what the journal holds
     Failed(crate::Error),
 
-    /// The batch at this position is a sync mark
-    SyncMark,
+    /// The batch at this position is a mark
+    Mark,
 
     /// There is no intact batch at this position
     NoBatch {
@@ -67,6 +67,15 @@ pub struct JournalBatchReader {
     /// End of the last intact batch
     last_valid_pos: u64,
 
+    /// The key in the last guard that was read, see [`Guard`]
+    key: Option<u64>,
+
+    /// Whether the last intact batch has a guard
+    is_key_current: bool,
+
+    /// Whether the last intact batch is a mark
+    ends_in_mark: bool,
+
     is_finished: bool,
 }
 
@@ -76,8 +85,21 @@ impl JournalBatchReader {
             reader,
             state,
             last_valid_pos: 0,
+            key: None,
+            is_key_current: false,
+            ends_in_mark: false,
             is_finished: false,
         }
+    }
+
+    /// Returns the key of the journal, if it has one.
+    pub(crate) fn key(&self) -> Option<u64> {
+        self.key
+    }
+
+    /// Whether the last intact batch is a mark.
+    pub(crate) fn ends_in_mark(&self) -> bool {
+        self.ends_in_mark
     }
 
     fn read_entry(&mut self, hasher: &mut Xxh3) -> Result<Entry, Stop> {
@@ -96,7 +118,7 @@ impl JournalBatchReader {
         let mut items = Vec::with_capacity(10);
         let mut cleared_keyspaces = Vec::new();
 
-        let mut has_guard = false;
+        let mut guard = None;
 
         for i in 0..item_count {
             match self.read_entry(&mut hasher)? {
@@ -106,12 +128,11 @@ impl JournalBatchReader {
                     value,
                     ..
                 } if i == 0 && Guard::is_guard(keyspace_id, &key) => {
-                    if Guard::decode(&value)
-                        .is_none_or(|guard| (guard.item_count, guard.seqno) != (item_count, seqno))
-                    {
+                    guard = Guard::decode(&value)
+                        .filter(|guard| (guard.item_count, guard.seqno) == (item_count, seqno));
+                    if guard.is_none() {
                         return Err(self.no_batch(JournalRecoveryError::ChecksumMismatch));
                     }
-                    has_guard = true;
                 }
                 Entry::Item {
                     keyspace_id,
@@ -138,18 +159,28 @@ impl JournalBatchReader {
             .read_raw(&mut end)
             .map_err(|e| stop(e.into(), self.reader.pos()))?;
 
-        match tail::parse_end(&end) {
-            Some(checksum) if checksum != hasher.digest() => {
-                Err(self.no_batch(JournalRecoveryError::ChecksumMismatch))
-            }
-            Some(_) if has_guard && item_count == 1 => Err(Stop::SyncMark),
-            Some(_) => Ok(Batch {
-                seqno,
-                items,
-                cleared_keyspaces,
-            }),
-            None => Err(self.no_batch(JournalRecoveryError::TooManyItems)),
+        let Some(checksum) = tail::parse_end(&end) else {
+            return Err(self.no_batch(JournalRecoveryError::TooManyItems));
+        };
+        if checksum != hasher.digest() {
+            return Err(self.no_batch(JournalRecoveryError::ChecksumMismatch));
         }
+
+        self.last_valid_pos = self.reader.pos();
+        self.is_key_current = guard.is_some();
+        self.key = guard.map(|guard| guard.key).or(self.key);
+
+        self.ends_in_mark = guard.is_some() && item_count == 1;
+
+        if self.ends_in_mark {
+            return Err(Stop::Mark);
+        }
+
+        Ok(Batch {
+            seqno,
+            items,
+            cleared_keyspaces,
+        })
     }
 
     fn no_batch(&self, reason: JournalRecoveryError) -> Stop {
@@ -171,19 +202,26 @@ impl JournalBatchReader {
                 start,
                 reached,
                 state: self.state,
+                key: self
+                    .key
+                    .filter(|_| self.is_key_current && !tail::is_batch_without_guard(&bytes)),
             };
 
-            if let Some(reason) = tail.damage(reason) {
-                log::error!(
-                    "Journal {path} is damaged at {start}, and what follows is not an unfinished write: {reason}",
-                );
-                return Err(crate::Error::JournalRecovery(reason));
-            }
+            let len = bytes.len();
 
-            log::warn!(
-                "Journal {path} ends in an unfinished write at {start}, discarding {} bytes",
-                bytes.len(),
-            );
+            match tail.examine(reason) {
+                Verdict::Damaged(reason) => {
+                    log::error!(
+                        "Journal {path} is damaged at {start}, and what follows is not an unfinished write: {reason}",
+                    );
+                    return Err(crate::Error::JournalRecovery(reason));
+                }
+                Verdict::CutOff | Verdict::Unfinished => {
+                    log::warn!(
+                        "Journal {path} ends in an unfinished write at {start}, discarding {len} bytes",
+                    );
+                }
+            }
         }
 
         self.reader.truncate(start)?;
@@ -221,13 +259,8 @@ impl Iterator for JournalBatchReader {
 
         loop {
             match self.read_batch() {
-                Ok(batch) => {
-                    self.last_valid_pos = self.reader.pos();
-                    return Some(Ok(batch));
-                }
-                Err(Stop::SyncMark) => {
-                    self.last_valid_pos = self.reader.pos();
-                }
+                Ok(batch) => return Some(Ok(batch)),
+                Err(Stop::Mark) => {}
                 Err(Stop::Failed(e)) => {
                     self.is_finished = true;
                     return Some(Err(e));

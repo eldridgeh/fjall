@@ -36,6 +36,12 @@ pub struct Writer {
     /// How much of the journal is known to be synced
     synced: u64,
 
+    /// Goes into every guard, see [`Guard`]
+    key: u64,
+
+    /// Whether there is a synced mark with the key before what is written next
+    is_key_current: bool,
+
     /// Whether a batch was written since the last sync mark
     is_sync_unmarked: bool,
 
@@ -52,6 +58,10 @@ pub struct Writer {
 
     compression: CompressionType,
     compression_threshold: usize,
+}
+
+fn new_key() -> std::io::Result<u64> {
+    getrandom::u64().map_err(std::io::Error::other)
 }
 
 /// Where a test makes the writer fail
@@ -206,63 +216,34 @@ impl Writer {
             );
         })?;
 
-        file.sync_all().inspect_err(|e| {
-            log::error!("Failed to fsync journal file at {}: {e:?}", path.display());
-        })?;
-
-        Ok(Self {
+        let mut writer = Self {
             path,
             file: BufWriter::new(file),
             buf: Vec::new(),
             is_buffer_dirty: false,
             position: Some(0),
             synced: 0,
+            key: new_key()?,
+            is_key_current: false,
             is_sync_unmarked: false,
             is_broken: false,
             #[cfg(test)]
             fault: None,
             compression: CompressionType::None,
             compression_threshold: 0,
-        })
+        };
+
+        // NOTE: This also syncs the file, with its size
+        writer.write_key()?;
+
+        Ok(writer)
     }
 
     pub fn from_file<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
         let path = path.as_ref();
 
         if !path.try_exists()? {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(path)
-                .inspect_err(|e| {
-                    log::error!("Failed to create journal file at {}: {e:?}", path.display());
-                })?;
-
-            file.set_len(PRE_ALLOCATED_BYTES).inspect_err(|e| {
-                log::error!(
-                    "Failed to set journal file size to {PRE_ALLOCATED_BYTES}B at {}: {e:?}",
-                    path.display(),
-                );
-            })?;
-
-            file.sync_all().inspect_err(|e| {
-                log::error!("Failed to fsync journal file at {}: {e:?}", path.display());
-            })?;
-
-            return Ok(Self {
-                path: path.into(),
-                file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
-                buf: Vec::new(),
-                is_buffer_dirty: false,
-                position: Some(0),
-                synced: 0,
-                is_sync_unmarked: false,
-                is_broken: false,
-                #[cfg(test)]
-                fault: None,
-                compression: CompressionType::None,
-                compression_threshold: 0,
-            });
+            return Self::create_new(path);
         }
 
         let file = OpenOptions::new()
@@ -279,6 +260,8 @@ impl Writer {
             is_buffer_dirty: false,
             position: None,
             synced: 0,
+            key: new_key()?,
+            is_key_current: false,
             is_sync_unmarked: false,
             is_broken: false,
             #[cfg(test)]
@@ -286,6 +269,44 @@ impl Writer {
             compression: CompressionType::None,
             compression_threshold: 0,
         })
+    }
+
+    /// Goes on with a journal that was read to its end, and synced.
+    ///
+    /// `key` is the key of the journal, if one was found. Unless the journal ends in a mark, one is
+    /// written: the batches before it were recovered, so they are never taken for an unfinished
+    /// write after this.
+    pub(crate) fn resume(&mut self, key: Option<u64>, ends_in_mark: bool) -> crate::Result<()> {
+        if let Some(key) = key {
+            self.key = key;
+        }
+        self.is_key_current = ends_in_mark;
+
+        if !ends_in_mark {
+            self.write_key()?;
+        }
+        Ok(())
+    }
+
+    /// Writes a mark that has the key, and syncs it.
+    fn write_key(&mut self) -> crate::Result<()> {
+        self.is_key_current = true;
+
+        self.write_sync_mark()
+            .and_then(|()| Ok(self.flush()?))
+            .and_then(|()| Ok(self.file.get_ref().sync_all()?))
+            .inspect_err(|e| {
+                self.is_broken = true;
+                log::error!(
+                    "Failed to start writing to journal file at {}: {e:?}",
+                    self.path.display(),
+                );
+            })?;
+
+        self.is_buffer_dirty = false;
+        self.synced = self.position.unwrap_or_default();
+
+        Ok(())
     }
 
     /// Persists the journal file.
@@ -391,6 +412,10 @@ impl Writer {
     ) -> crate::Result<usize> {
         self.check_usable()?;
 
+        if !self.is_key_current {
+            self.write_key()?;
+        }
+
         let item_count = u32::try_from(item_count)
             .ok()
             .and_then(|count| count.checked_add(1))
@@ -421,6 +446,7 @@ impl Writer {
             seqno,
             position,
             synced: self.synced,
+            key: self.key,
         }
         .encode_into(&mut self.buf)?;
 

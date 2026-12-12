@@ -124,6 +124,12 @@ impl Journal {
         Ok(JournalBatchReader::new(raw_reader, JournalState::Active))
     }
 
+    /// Goes on writing after what `reader` read, once it is finished.
+    pub fn resume(&self, reader: &JournalBatchReader) -> crate::Result<()> {
+        self.get_writer()?
+            .resume(reader.key(), reader.ends_in_mark())
+    }
+
     /// Persists the journal.
     pub fn persist(&self, mode: PersistMode) -> crate::Result<()> {
         let mut journal_writer = self.get_writer()?;

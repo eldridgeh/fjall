@@ -719,11 +719,11 @@ impl Database {
             if !journal_recovery.was_active_created {
                 log::trace!("Replaying active journal");
 
-                let reader = db.supervisor.journal.get_reader()?;
+                let mut reader = db.supervisor.journal.get_reader()?;
 
                 let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
 
-                for batch in reader {
+                for batch in reader.by_ref() {
                     let batch = batch?;
 
                     for item in batch.items {
@@ -781,6 +781,8 @@ impl Database {
                         persisted_seqnos.remove(keyspace_id);
                     }
                 }
+
+                db.supervisor.journal.resume(&reader)?;
 
                 for keyspace in keyspaces.values() {
                     let size = keyspace.tree.active_memtable().size();

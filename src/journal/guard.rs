@@ -20,8 +20,13 @@ const KEY: &[u8] = b"batch";
 /// batch and skips it, because ID 0 is never the ID of a named keyspace. So older releases can
 /// open a journal that has guards, and batches they write, without one, are still accepted.
 ///
-/// A batch that has no other item is a sync mark: it is written after a sync, and says how much
-/// of the journal was synced.
+/// A batch that has no other item is a mark. One is written after a sync, and says how much of
+/// the journal was synced.
+///
+/// Values are stored as they are, and can hold anything, batches with a valid checksum
+/// included. So what looks like a batch in a damaged part of a journal may be a part of a value.
+/// The key tells them apart: it is random, is never handed out, and is in a synced part of the
+/// journal before the first value that could be mistaken for a batch is written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Guard {
     /// Number of items in the batch, with this one
@@ -36,15 +41,19 @@ pub struct Guard {
 
     /// How much of the journal was known to be synced when the batch was written
     pub synced: u64,
+
+    /// Random number that all guards of a journal share
+    pub key: u64,
 }
 
 impl Guard {
     pub fn encode_into(&self, writer: &mut Vec<u8>) -> crate::Result<()> {
-        let mut value = Vec::with_capacity(4 + 8 + 8 + 8);
+        let mut value = Vec::with_capacity(4 + 8 + 8 + 8 + 8);
         value.extend(self.item_count.to_le_bytes());
         value.extend(self.seqno.to_le_bytes());
         value.extend(self.position.to_le_bytes());
         value.extend(self.synced.to_le_bytes());
+        value.extend(self.key.to_le_bytes());
 
         serialize_marker_item(
             writer,
@@ -59,7 +68,11 @@ impl Guard {
     }
 
     pub fn is_guard(keyspace_id: InternalKeyspaceId, key: &[u8]) -> bool {
-        keyspace_id == KEYSPACE_ID && key == KEY
+        keyspace_id == KEYSPACE_ID && Self::is_key(key)
+    }
+
+    pub fn is_key(key: &[u8]) -> bool {
+        key == KEY
     }
 
     /// Reads a guard from an item's value.
@@ -69,13 +82,15 @@ impl Guard {
         let (item_count, value) = value.split_first_chunk()?;
         let (seqno, value) = value.split_first_chunk()?;
         let (position, value) = value.split_first_chunk()?;
-        let (synced, _) = value.split_first_chunk()?;
+        let (synced, value) = value.split_first_chunk()?;
+        let (key, _) = value.split_first_chunk()?;
 
         Some(Self {
             item_count: u32::from_le_bytes(*item_count),
             seqno: SeqNo::from_le_bytes(*seqno),
             position: u64::from_le_bytes(*position),
             synced: u64::from_le_bytes(*synced),
+            key: u64::from_le_bytes(*key),
         })
     }
 }

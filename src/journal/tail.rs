@@ -10,16 +10,24 @@
 //! journal files are never reused. A process that stops in the middle of a write leaves the
 //! beginning of a batch, followed by zeros or the end of the file.
 //!
-//! Anything else did not come from an unfinished write, and neither did a damaged batch that is
-//! followed by a batch that was written after it was synced. Cutting those off would drop
-//! batches that were reported as durable.
+//! A damaged batch that was synced did not come from an unfinished write. Cutting it off would
+//! drop batches that were reported as durable. Every batch says how much of the journal was synced
+//! before it, and a mark is written after every sync, so what follows the damaged batch tells.
+//!
+//! What a value holds never turns an unfinished write into damage: otherwise, whoever chooses a
+//! value could keep the database from opening after a power loss. A value can look like a batch
+//! or the end of one, so only the key of the journal (see [`Guard`]) proves that something is a
+//! batch.
+//!
+//! Releases without guards did not write any of this. For what they wrote last in a journal, all
+//! there is to go by is what an unfinished write looks like. Anything else is taken as damage.
 
 use super::{
     batch_reader::JournalState,
     entry::{Tag, CLEAR_BYTES, END_BYTES, ITEM_HEADER_BYTES, START_BYTES},
     guard::Guard,
 };
-use crate::{file::MAGIC_BYTES, JournalRecoveryError};
+use crate::{file::MAGIC_BYTES, keyspace::InternalKeyspaceId, JournalRecoveryError};
 use xxhash_rust::xxh3::xxh3_64;
 
 /// The smallest unit a disk writes as a whole
@@ -37,44 +45,86 @@ pub struct Tail<'a> {
     pub reached: u64,
 
     pub state: JournalState,
+
+    /// The key of the journal, if the tail was written with it
+    pub key: Option<u64>,
+}
+
+/// Whether `bytes` start with a batch of a release without guards.
+///
+/// What is missing is zero, like the keyspace ID of a guard, so an unfinished batch that should
+/// have a guard never looks like this.
+pub fn is_batch_without_guard(bytes: &[u8]) -> bool {
+    let Some((start, entry)) = bytes.split_first_chunk::<START_BYTES>() else {
+        return false;
+    };
+    if start.first() != Some(&u8::from(Tag::Start)) {
+        return false;
+    }
+
+    match entry.first().map(|tag| Tag::try_from(*tag)) {
+        Some(Ok(Tag::Item)) => split_item(entry)
+            .is_some_and(|(keyspace_id, key, ..)| keyspace_id != 0 && !Guard::is_key(key)),
+        Some(Ok(Tag::Clear)) => true,
+        _ => false,
+    }
+}
+
+/// What to make of a tail
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    /// The process stopped while it wrote the batch, so that was never synced
+    CutOff,
+
+    /// An unfinished write, as far as can be told
+    ///
+    /// If the mark of the last sync did not reach the disk, damage after that sync looks the same.
+    Unfinished,
+
+    Damaged(JournalRecoveryError),
 }
 
 impl Tail<'_> {
-    /// Returns what is wrong with the journal, or `None` if it ends in an unfinished write.
-    ///
     /// `reason` is why the batch at the start of the tail was not accepted.
-    pub fn damage(&self, reason: JournalRecoveryError) -> Option<JournalRecoveryError> {
-        match self.following_batches() {
-            Following::None => {}
-            // Like the damaged batch, they were written since the last sync. Pages reach the disk
-            // in any order, so a power loss can keep them and lose sectors before them.
-            Following::Unsynced { first }
-                if self.state == JournalState::Active
-                    && self.has_missing_sector(self.sector_start(first)) =>
-            {
-                return None;
-            }
-            Following::Unsynced { .. } | Following::Synced => {
-                return Some(JournalRecoveryError::MidJournalCorruption);
-            }
+    pub fn examine(&self, reason: JournalRecoveryError) -> Verdict {
+        let following = self.following_batches();
+
+        if matches!(following, Following::Synced) {
+            return Verdict::Damaged(JournalRecoveryError::MidJournalCorruption);
         }
 
-        let is_unfinished = if self.ends_in_end_marker() {
-            // The batch was written as a whole, so it is unfinished only if a part of it did not
-            // reach the disk. All of a sealed journal did.
-            self.state == JournalState::Active && self.has_missing_sector(self.bytes.len())
-        } else {
-            let end = self.start + self.bytes.len() as u64;
+        // The batch goes on where nothing was written. If there seems to be the end of one, a
+        // damaged length may have skipped it, or it is a part of a value.
+        let is_cut_off = matches!(following, Following::None)
+            && self.reached > self.start + self.bytes.len() as u64;
+        let is_plainly_cut_off =
+            is_cut_off && !self.has_missing_sector() && !self.ends_in_end_marker();
 
-            // The batch goes on where nothing was written
-            self.reached > end
-                || (self.state == JournalState::Active && self.has_missing_sector(self.bytes.len()))
-                // No batch was ever completed here: there is no end marker, nor all the items of a
-                // batch with something else in the place of one
-                || (reason != JournalRecoveryError::TooManyItems && !self.has_end_marker())
-        };
+        match self.state {
+            JournalState::Active if is_plainly_cut_off => Verdict::CutOff,
 
-        (!is_unfinished).then_some(reason)
+            // Every sync is followed by a mark, so nothing here is known to have been synced
+            JournalState::Active if self.key.is_some() => Verdict::Unfinished,
+
+            // There are no marks to go by, only what an unfinished write looks like
+            JournalState::Active if is_cut_off || self.has_missing_sector() => Verdict::Unfinished,
+
+            // Sealed journals end in a mark, and all of it did reach the disk
+            JournalState::Sealed if self.key.is_some() => Verdict::Damaged(reason),
+
+            // Older releases went on to seal a journal after a write to it had failed
+            JournalState::Sealed if is_cut_off => Verdict::Unfinished,
+
+            // This can have been a batch: there are others after it, or an end marker, or all the
+            // items with something else in the place of one
+            _ if matches!(following, Following::Unsynced) => {
+                Verdict::Damaged(JournalRecoveryError::MidJournalCorruption)
+            }
+            _ if reason == JournalRecoveryError::TooManyItems || self.has_end_marker() => {
+                Verdict::Damaged(reason)
+            }
+            _ => Verdict::Unfinished,
+        }
     }
 
     fn ends_in_end_marker(&self) -> bool {
@@ -90,59 +140,61 @@ impl Tail<'_> {
             .any(|end| parse_end(end).is_some())
     }
 
-    /// Returns where the sector that holds the byte at `at` starts in the tail.
-    ///
-    /// The sector that an intact batch starts in did reach the disk.
-    fn sector_start(&self, at: usize) -> usize {
-        #[expect(clippy::cast_possible_truncation, reason = "less than SECTOR_BYTES")]
-        let offset = ((self.start + at as u64) % SECTOR_BYTES as u64) as usize;
-        at.saturating_sub(offset)
-    }
-
-    /// Whether a sector in the first `len` bytes holds only zeros.
-    fn has_missing_sector(&self, len: usize) -> bool {
-        let bytes = self.bytes.get(..len).unwrap_or(self.bytes);
-
-        // The batch shares its first sector with the batch before it. A single zero there is as
-        // likely a damaged byte as a missing sector, so it does not count.
+    /// Whether a sector holds only zeros.
+    fn has_missing_sector(&self) -> bool {
+        // The batch shares its first sector with the batch before it
         #[expect(clippy::cast_possible_truncation, reason = "less than SECTOR_BYTES")]
         let used = (self.start % SECTOR_BYTES as u64) as usize;
         let shared = (SECTOR_BYTES - used) % SECTOR_BYTES;
-        let (first, rest) = bytes.split_at_checked(shared).unwrap_or((bytes, &[]));
+        let (first, rest) = self
+            .bytes
+            .split_at_checked(shared)
+            .unwrap_or((self.bytes, &[]));
 
         let is_zero = |sector: &[u8]| sector.iter().all(|byte| *byte == 0);
 
-        (first.len() > 1 && is_zero(first)) || rest.chunks(SECTOR_BYTES).any(is_zero)
+        (!first.is_empty() && is_zero(first)) || rest.chunks(SECTOR_BYTES).any(is_zero)
     }
 
     /// Looks for intact batches that start anywhere after the start of the tail.
     fn following_batches(&self) -> Following {
-        // A value can hold anything, including many beginnings of batches that all run on to the
-        // end of the tail. Bounding the work keeps recovery linear: past it, the tail counts as
-        // damaged, which loses nothing.
-        let mut work = self.bytes.len().saturating_mul(16).saturating_add(1 << 20);
+        // Without a key, anything that looks like a batch has to be checked, and a value can hold
+        // many beginnings of batches that all run on to the end of the tail. Past this much work
+        // the tail counts as damaged, which loses nothing.
+        //
+        // With a key, only what is a batch is checked. Batches do not overlap, so that takes one
+        // pass over the tail, and has no limit.
+        let mut work = if self.key.is_some() {
+            usize::MAX
+        } else {
+            self.bytes.len().saturating_mul(16).saturating_add(1 << 20)
+        };
 
         let mut following = Following::None;
         let mut at = 1;
 
         while let Some(bytes) = self.bytes.get(at..).filter(|bytes| !bytes.is_empty()) {
-            match check_batch(bytes, &mut work) {
+            let is_candidate = match (peek_guard(bytes), self.key) {
                 // A batch at another position is a copy inside of a value
-                Ok(batch)
-                    if batch
-                        .guard
-                        .is_some_and(|guard| guard.position != self.start + at as u64) =>
-                {
-                    at += 1;
+                (Some(guard), key) => {
+                    guard.position == self.start + at as u64
+                        && key.is_none_or(|key| key == guard.key)
                 }
+                (None, key) => key.is_none(),
+            };
+
+            if !is_candidate {
+                at += 1;
+                continue;
+            }
+
+            match check_batch(bytes, &mut work) {
                 Ok(batch) => {
                     // When it was written, was it known that the damaged batch was synced?
                     if batch.guard.is_none_or(|guard| guard.synced > self.start) {
                         return Following::Synced;
                     }
-                    if matches!(following, Following::None) {
-                        following = Following::Unsynced { first: at };
-                    }
+                    following = Following::Unsynced;
                     at += batch.len;
                 }
                 Err(NotIntact) if work == 0 => return Following::Synced,
@@ -159,10 +211,7 @@ enum Following {
     None,
 
     /// Every one of them was written before the damaged batch was synced
-    Unsynced {
-        /// Where the first one starts in the tail
-        first: usize,
-    },
+    Unsynced,
 
     /// The damaged batch was synced before one of them was written, or may have been
     Synced,
@@ -198,18 +247,12 @@ pub fn check_batch(bytes: &[u8], work: &mut usize) -> Result<IntactBatch, NotInt
     }
     let item_count = u32::from_le_bytes(*item_count);
 
-    let mut guard = None;
     let mut rest = body;
-    for i in 0..item_count {
+    for _ in 0..item_count {
         spend(work, 1)?;
-
-        let entry = rest;
-        let entry_bytes = entry_bytes(entry).ok_or(NotIntact)?;
-        rest = entry.get(entry_bytes..).ok_or(NotIntact)?;
-
-        if i == 0 {
-            guard = entry.get(..entry_bytes).and_then(decode_guard);
-        }
+        rest = entry_bytes(rest)
+            .and_then(|len| rest.get(len..))
+            .ok_or(NotIntact)?;
     }
 
     let checksum = rest.first_chunk().and_then(parse_end).ok_or(NotIntact)?;
@@ -217,6 +260,7 @@ pub fn check_batch(bytes: &[u8], work: &mut usize) -> Result<IntactBatch, NotInt
     spend(work, items.len())?;
 
     // A start marker that does not match its guard is damaged too
+    let guard = peek_guard(bytes);
     let seqno = start.last_chunk().map(|bytes| u64::from_le_bytes(*bytes));
     let is_start_intact =
         guard.is_none_or(|guard| guard.item_count == item_count && Some(guard.seqno) == seqno);
@@ -257,13 +301,28 @@ fn entry_bytes(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-fn decode_guard(item: &[u8]) -> Option<Guard> {
-    let (header, rest) = item.split_first_chunk::<ITEM_HEADER_BYTES>()?;
+/// Returns the guard of the batch that `bytes` seem to start with, without checking the batch.
+fn peek_guard(bytes: &[u8]) -> Option<Guard> {
+    let (start, items) = bytes.split_first_chunk::<START_BYTES>()?;
+    if *start.first()? != u8::from(Tag::Start) {
+        return None;
+    }
+
+    let (keyspace_id, key, value_len, rest) = split_item(items)?;
+
+    (*items.first()? == u8::from(Tag::Item) && Guard::is_guard(keyspace_id, key))
+        .then(|| rest.get(..value_len as usize).and_then(Guard::decode))
+        .flatten()
+}
+
+/// Returns the keyspace ID, the key and the on-disk value length of an item, and what follows.
+fn split_item(bytes: &[u8]) -> Option<(InternalKeyspaceId, &[u8], u32, &[u8])> {
+    let (header, rest) = bytes.split_first_chunk::<ITEM_HEADER_BYTES>()?;
     let keyspace_id = u64::from_le_bytes(*header.get(3..)?.first_chunk()?);
     let key_len = u16::from_le_bytes(*header.get(11..)?.first_chunk()?);
-    let (key, value) = rest.split_at_checked(usize::from(key_len))?;
+    let on_disk_value_len = u32::from_le_bytes(*header.last_chunk()?);
 
-    (header.first() == Some(&u8::from(Tag::Item)) && Guard::is_guard(keyspace_id, key))
-        .then(|| Guard::decode(value))
-        .flatten()
+    let (key, rest) = rest.split_at_checked(usize::from(key_len))?;
+
+    Some((keyspace_id, key, on_disk_value_len, rest))
 }

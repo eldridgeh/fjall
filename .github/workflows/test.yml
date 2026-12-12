@@ -103,6 +103,20 @@ jobs:
           RUST_LOG: trace
       - name: Run tests
         run: cargo nextest run --features lz4 --no-fail-fast
+      - name: Compare with the version before (temporary)
+        if: always()
+        shell: bash
+        run: |
+          git fetch --depth 1 origin 0a20c91dcd8e32da6f82a15c422a5b5717a77a79
+          git worktree add ../before FETCH_HEAD
+          tests='test(=tx::optimistic::oracle::tests::oracle_committed_txns_does_not_leak) | test(=meta_keyspace::tests::meta_keyspace_gc_after_keyspace_churn) | test(=write_during_read)'
+          (cd ../before && cargo nextest run --features lz4 --no-run)
+          for round in 1 2 3 4; do
+            for side in ../before .; do
+              echo "COMPARE round $round: $side"
+              (cd $side && cargo nextest run --features lz4 --no-fail-fast --test-threads 1 -E "$tests")
+            done
+          done
       - name: Run doc tests
         run: cargo test --doc
   codecov:

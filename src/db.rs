@@ -442,7 +442,16 @@ impl Database {
                 self.is_poisoned.poison();
             })?;
 
-        self.meta_keyspace.remove_keyspace(&handle.name)?;
+        // IMPORTANT: The keyspace may be gone even if this fails, because what fails can be the last
+        // sync. Then everything that is written to it from now on would be gone too.
+        self.meta_keyspace
+            .remove_keyspace(&handle.name)
+            .inspect_err(|e| {
+                log::error!(
+                    "deleting a keyspace failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
+                );
+                self.is_poisoned.poison();
+            })?;
 
         handle
             .is_deleted

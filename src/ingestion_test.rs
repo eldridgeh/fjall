@@ -25,7 +25,7 @@ pub fn flush(db: &Database, keyspace: &Keyspace) -> crate::Result<()> {
 }
 
 /// The highest number of the files in a folder that are named with a prefix and a number
-fn highest(folder: &Path, prefix: &str) -> u64 {
+pub fn highest(folder: &Path, prefix: &str) -> u64 {
     std::fs::read_dir(folder)
         .expect("should list folder")
         .filter_map(|dirent| {
@@ -37,7 +37,7 @@ fn highest(folder: &Path, prefix: &str) -> u64 {
 }
 
 /// Takes a name, so that the tree cannot create the file that it wants to write next.
-fn block(path: PathBuf) -> std::io::Result<PathBuf> {
+pub fn block(path: PathBuf) -> std::io::Result<PathBuf> {
     std::fs::create_dir(&path)?;
     Ok(path)
 }

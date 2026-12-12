@@ -1,8 +1,11 @@
 //! A power loss keeps a batch in all keyspaces or in none, whatever writes it to tables.
 
 use crate::{
-    flush::worker::run as run_flush, test_disk, worker_pool::sync_for_flush, AbstractTree,
-    Database, Keyspace, KeyspaceCreateOptions,
+    flush::worker::run as run_flush,
+    ingestion_test::{block, highest},
+    test_disk,
+    worker_pool::sync_for_flush,
+    AbstractTree, Database, Keyspace, KeyspaceCreateOptions,
 };
 use std::path::Path;
 use test_log::test;
@@ -199,6 +202,39 @@ fn delete_fails_if_the_sync_fails() -> crate::Result<()> {
     assert!(fixture.db.keyspace_exists("a"));
 
     assert_eq!((some("first"), some("first")), fixture.after_power_loss()?);
+    Ok(())
+}
+
+/// Whether the keyspace is gone is only known after a restart, so nothing is written until then.
+#[test]
+fn delete_fails_halfway() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write("first")?;
+
+    // The deletion makes the next version of the meta keyspace
+    let meta_folder = fixture
+        .folder
+        .path()
+        .join("db")
+        .join(crate::file::KEYSPACES_FOLDER)
+        .join("0");
+    let next = highest(&meta_folder, "v") + 1;
+    let blocked = block(meta_folder.join(format!("v{next}")))?;
+    assert!(fixture.db.delete_keyspace(fixture.a.clone()).is_err());
+    std::fs::remove_dir(blocked)?;
+
+    assert!(matches!(
+        fixture.a.insert("key", "second"),
+        Err(crate::Error::Poisoned),
+    ));
+    assert!(matches!(
+        fixture.write("second"),
+        Err(crate::Error::Poisoned)
+    ));
+    assert!(matches!(
+        fixture.db.persist(crate::PersistMode::SyncAll),
+        Err(crate::Error::Poisoned),
+    ));
     Ok(())
 }
 

@@ -54,6 +54,11 @@ pub struct Tail<'a> {
 ///
 /// What is missing is zero, like the keyspace ID of a guard, so an unfinished batch that should
 /// have a guard never looks like this.
+///
+/// If such a release went on with a journal that has a key, and the beginning of its first batch is
+/// lost, this cannot tell. The batch then counts as one with a guard. Nothing proves that it was
+/// synced, because that release writes no marks, so it is cut off with all batches after it, and a
+/// copy is kept. Its other batches follow one without a guard, so they are not affected.
 pub fn is_batch_without_guard(bytes: &[u8]) -> bool {
     let Some((start, entry)) = bytes.split_first_chunk::<START_BYTES>() else {
         return false;

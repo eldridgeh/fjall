@@ -661,6 +661,38 @@ fn damage_before_batch_without_guard() -> crate::Result<()> {
     Ok(())
 }
 
+/// The exception is the first batch that an older release writes to a journal that has a key. If
+/// its beginning is lost, it cannot be told from an unfinished one of this version. A copy is kept
+/// of it and of all that follows.
+#[test]
+fn lost_beginning_of_the_first_batch_without_guard() -> crate::Result<()> {
+    let mut image = write_noise(&[10], PersistMode::SyncAll)?;
+    image.push_without_guard(&noise(5_000));
+    image.push_without_guard(b"after");
+    image.push_without_guard(b"and after that");
+
+    let first = sectors(image.batches[1].clone()).remove(0);
+    let mut bytes = image.with_zeros();
+    bytes[first].fill(0);
+
+    let recovered = recover(&bytes, JournalState::Active)?;
+    assert!(recovered.error.is_none());
+    assert_eq!(vec![100], recovered.seqnos);
+    let start = image.batches[1].start;
+    assert!(recovered.copies == [bytes[start..image.bytes.len()].to_vec()]);
+
+    // The beginning of any other one tells nothing either, but the batch before it does
+    let first = sectors(image.batches[2].clone()).remove(0);
+    let mut bytes = image.with_zeros();
+    bytes[first].fill(0);
+    assert_refused(
+        &bytes,
+        JournalState::Active,
+        MID_JOURNAL,
+        "beginning of the second one",
+    )
+}
+
 /// Looking for batches after the damage takes no longer for values that look like many.
 #[test]
 fn many_misleading_starts() -> crate::Result<()> {

@@ -6,7 +6,7 @@ use crate::{
     compaction::worker::run as run_compaction, flush::worker::run as run_flush, poison::PoisonDart,
     stats::Stats, supervisor::Supervisor, Keyspace,
 };
-use lsm_tree::{Memtable, MemtableId};
+use lsm_tree::Memtable;
 use std::{
     borrow::Cow,
     sync::{
@@ -19,11 +19,12 @@ use std::{
 /// Something for a worker to do
 ///
 /// The queue has no limit, so sending never waits: not before there are workers, not if all of them
-/// have crashed, and not if a worker sends while the others do too. What is in the queue is limited
-/// by what it is about instead, so it does not grow with the number of writes, and nothing has to be
-/// dropped. Only the functions named here send them.
+/// have crashed, and not if a worker sends while the others do too. Instead, every keyspace has a
+/// limit of its own for each kind, see the functions named here, which are the only ones that send
+/// them. Nothing has to be dropped for that: a request that is in the queue covers later ones. So
+/// the queue has at most two messages more than there are workers for each keyspace.
 pub enum WorkerMessage {
-    /// There is a task for the flush manager: one for each time that a memtable was sealed, see
+    /// There is a task for the flush manager, at most one for each keyspace, see
     /// `Keyspace::request_flush`
     Flush,
 
@@ -33,8 +34,8 @@ pub enum WorkerMessage {
     /// Sent until all workers are gone, when the database is dropped
     Close,
 
-    /// At most one for each active memtable, see `Keyspace::request_rotation`
-    RotateMemtable(Keyspace, MemtableId),
+    /// At most one for each keyspace, see `Keyspace::request_rotation`
+    RotateMemtable(Keyspace),
 }
 
 impl std::fmt::Debug for WorkerMessage {
@@ -46,8 +47,8 @@ impl std::fmt::Debug for WorkerMessage {
                 Self::Flush => Cow::Borrowed("WorkerMessage:Flush"),
                 Self::Compact(k) => Cow::Owned(format!("WorkerMessage:Compact({:?})", k.name)),
                 Self::Close => Cow::Borrowed("WorkerMessage:Close"),
-                Self::RotateMemtable(k, memtable_id) =>
-                    Cow::Owned(format!("WorkerMessage:Rotate({:?}, {memtable_id})", k.name)),
+                Self::RotateMemtable(k) =>
+                    Cow::Owned(format!("WorkerMessage:Rotate({:?})", k.name)),
             }
         )
     }
@@ -232,16 +233,21 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
         WorkerMessage::Close => {
             return Ok(true);
         }
-        WorkerMessage::RotateMemtable(keyspace, memtable_id) => {
+        WorkerMessage::RotateMemtable(keyspace) => {
             log::trace!("acquiring journal lock");
             let journal_writer = keyspace.supervisor.journal.get_writer()?;
-            keyspace.inner_rotate_memtable(journal_writer, memtable_id)?;
+            if let Some(memtable_id) = keyspace.rotation_started() {
+                keyspace.inner_rotate_memtable(journal_writer, memtable_id)?;
+            }
         }
         WorkerMessage::Flush => {
             let Some(dequeued) = ctx.supervisor.flush_manager.dequeue() else {
                 return Ok(false);
             };
             let task = &dequeued.task;
+
+            // Before it looks at what is sealed, so that what is sealed from now on can ask again
+            task.keyspace.flush_started();
 
             let synced = sync_for_flush(&ctx.supervisor, &task.keyspace)?;
 

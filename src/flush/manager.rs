@@ -30,7 +30,8 @@ impl Drop for Dequeued<'_> {
 
 impl FlushManager {
     pub fn new() -> Self {
-        // Without a limit, like the queue of the workers: there is one task for each message to flush
+        // Without a limit, like the queue of the workers: there is one task for each message to
+        // flush, so at most one for each keyspace
         let (tx, rx) = flume::unbounded();
 
         Self {

@@ -22,14 +22,14 @@ use crate::{
     worker_pool::WorkerMessage,
     Database, Guard, Iter,
 };
-use lsm_tree::{AbstractTree, AnyTree, Memtable, SeqNo, UserKey, UserValue};
+use lsm_tree::{AbstractTree, AnyTree, Memtable, MemtableId, SeqNo, UserKey, UserValue};
 use options::CreateOptions;
 use sealed::SealedMemtables;
 use std::{
     ops::RangeBounds,
     path::Path,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, MutexGuard,
     },
     time::{Duration, Instant},
@@ -97,6 +97,13 @@ pub struct KeyspaceInner {
 
     /// Compactions that were requested and not started yet
     pending_compactions: AtomicUsize,
+
+    /// Whether a flush was requested and not started yet
+    is_flush_requested: AtomicBool,
+
+    /// One more than the ID of the memtable to seal, if that was requested and not started yet,
+    /// or else 0
+    requested_rotation: AtomicU64,
 
     #[expect(unused)]
     lock_file: LockedFileGuard,
@@ -386,6 +393,8 @@ impl Keyspace {
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
             pending_compactions: AtomicUsize::default(),
+            is_flush_requested: AtomicBool::default(),
+            requested_rotation: AtomicU64::default(),
             is_deleted: AtomicBool::default(),
             is_poisoned: db.is_poisoned.clone(),
             lock_file: db.lock_file.clone(),
@@ -432,6 +441,8 @@ impl Keyspace {
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
             pending_compactions: AtomicUsize::default(),
+            is_flush_requested: AtomicBool::default(),
+            requested_rotation: AtomicU64::default(),
             id: keyspace_id,
             name,
             config,
@@ -881,7 +892,7 @@ impl Keyspace {
     pub(crate) fn inner_rotate_memtable(
         &self,
         journal_writer: MutexGuard<'_, crate::journal::writer::Writer>,
-        memtable_id: lsm_tree::MemtableId,
+        memtable_id: MemtableId,
     ) -> crate::Result<bool> {
         log::debug!("Rotating keyspace {:?}", self.name);
 
@@ -990,13 +1001,25 @@ impl Keyspace {
         Ok(throttled)
     }
 
-    /// Lets a worker flush the sealed memtables.
+    /// Lets a worker flush the sealed memtables, unless one is asked to already.
+    ///
+    /// A flush looks for all sealed memtables when it starts, so one that has not started yet
+    /// covers everything that is sealed until then.
     pub(crate) fn request_flush(&self) {
+        if self.is_flush_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
         self.supervisor.flush_manager.enqueue(Arc::new(FlushTask {
             keyspace: self.clone(),
         }));
 
         self.worker_messager.send(WorkerMessage::Flush).ok();
+    }
+
+    /// A worker took a request to flush the keyspace.
+    pub(crate) fn flush_started(&self) {
+        self.is_flush_requested.swap(false, Ordering::AcqRel);
     }
 
     /// Lets a worker compact the keyspace, unless all of them are asked to already.
@@ -1032,23 +1055,34 @@ impl Keyspace {
 
     /// Lets a worker seal the active memtable, unless one is asked to already.
     pub(crate) fn request_rotation(&self) {
-        // The lock is held so that only one caller finds that it was not requested yet
+        // The lock is held so that the last caller is the one with the newest memtable
         let lock = self.tree.get_version_history_lock();
         let latest_version = lock.latest_version();
         let active_memtable = &latest_version.active_memtable;
 
-        // An empty one is not sealed, so it would stay active and never be requested again
-        if active_memtable.is_empty() || active_memtable.is_flagged_for_rotation() {
+        // An empty one is not sealed
+        if active_memtable.is_empty() {
             return;
         }
-        active_memtable.flag_rotated();
 
-        self.worker_messager
-            .send(WorkerMessage::RotateMemtable(
-                self.clone(),
-                active_memtable.id(),
-            ))
-            .ok();
+        // If an older one was requested, it is sealed already, so this one takes its place
+        let is_requested = self
+            .requested_rotation
+            .swap(active_memtable.id() + 1, Ordering::AcqRel)
+            != 0;
+
+        if !is_requested {
+            self.worker_messager
+                .send(WorkerMessage::RotateMemtable(self.clone()))
+                .ok();
+        }
+    }
+
+    /// A worker took a request to seal a memtable, and gets the ID of the memtable.
+    pub(crate) fn rotation_started(&self) -> Option<MemtableId> {
+        self.requested_rotation
+            .swap(0, Ordering::AcqRel)
+            .checked_sub(1)
     }
 
     pub(crate) fn check_memtable_rotate(&self, size: u64) {

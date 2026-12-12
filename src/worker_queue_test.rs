@@ -140,8 +140,8 @@ fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
     Ok(())
 }
 
-/// However often something is requested, and although nobody takes it, no request waits, and only
-/// flushes add up, because there is one for each sealed memtable.
+/// However often something is requested, and although nobody takes it, no request waits, and there
+/// is one of each kind.
 #[test]
 fn requests_do_not_wait_or_pile_up() -> crate::Result<()> {
     const REQUESTS: usize = 5_000;
@@ -163,28 +163,38 @@ fn requests_do_not_wait_or_pile_up() -> crate::Result<()> {
             for _ in 0..REQUESTS {
                 keyspace.request_rotation();
                 keyspace.request_compaction();
-            }
-            assert_eq!(2, db.worker_pool.rx.len());
-
-            for _ in 0..REQUESTS {
                 keyspace.request_flush();
             }
-            assert_eq!(2 + REQUESTS, db.worker_pool.rx.len());
+            assert_eq!(3, db.worker_pool.rx.len());
+            assert_eq!(1, db.supervisor.flush_manager.len());
+
+            // Not if every request is for another memtable either
+            for _ in 0..10 {
+                keyspace.rotate_memtable()?;
+                keyspace.tree.insert("key", "value", 0);
+                keyspace.request_rotation();
+            }
+            assert_eq!(3, db.worker_pool.rx.len());
+            assert_eq!(1, db.supervisor.flush_manager.len());
             Ok(db)
         }
     })?;
 
-    // Once it was taken, it can be requested again
-    keyspace.compaction_started();
-    keyspace.request_compaction();
-    assert_eq!(3 + REQUESTS, db.worker_pool.rx.len());
+    // The newest memtable is the one that is sealed
+    let active_memtable_id = keyspace.tree.active_memtable().id();
+    assert_eq!(Some(active_memtable_id), keyspace.rotation_started());
+    assert_eq!(None, keyspace.rotation_started());
 
-    // The next memtable was not requested yet
-    keyspace.rotate_memtable()?;
-    keyspace.insert("key", "value")?;
-    keyspace.request_rotation();
-    keyspace.request_rotation();
-    assert_eq!(5 + REQUESTS, db.worker_pool.rx.len());
+    // Once they were taken, they can be requested again
+    keyspace.compaction_started();
+    keyspace.flush_started();
+    for _ in 0..REQUESTS {
+        keyspace.request_rotation();
+        keyspace.request_compaction();
+        keyspace.request_flush();
+    }
+    assert_eq!(6, db.worker_pool.rx.len());
+    assert_eq!(2, db.supervisor.flush_manager.len());
     Ok(())
 }
 

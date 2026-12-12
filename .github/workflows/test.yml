@@ -105,6 +105,17 @@ jobs:
         run: cargo nextest run --features lz4 --no-fail-fast
       - name: Run doc tests
         run: cargo test --doc
+  compare:
+    # Temporary: times commits and deletions against the version before
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+        working-directory: compare
+      - run: df -T /tmp; ./target/release/compare; ./target/release/compare
+        working-directory: compare
   codecov:
     # This uploads to another service
     if: github.ref_name != 'uncannydb-release-blockers'

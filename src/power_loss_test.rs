@@ -180,6 +180,85 @@ fn ingestion_does_not_outrun_the_journal() -> crate::Result<()> {
     Ok(())
 }
 
+/// A deleted keyspace is gone at once, so what was written before that has to be synced.
+#[test]
+fn delete_does_not_outrun_the_journal() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write("first")?;
+    fixture.db.persist(crate::PersistMode::SyncAll)?;
+    fixture.write("second")?;
+    fixture.db.delete_keyspace(fixture.a.clone())?;
+
+    assert_eq!((None, some("second")), fixture.after_power_loss()?);
+    Ok(())
+}
+
+/// If they cannot be synced, nothing is deleted.
+#[test]
+fn delete_fails_if_the_sync_fails() -> crate::Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write("first")?;
+    fixture.db.persist(crate::PersistMode::SyncAll)?;
+    fixture.write("second")?;
+
+    fixture.db.supervisor.journal.get_writer()?.fault = Some(crate::journal::writer::Fault::Sync);
+    assert!(fixture.db.delete_keyspace(fixture.a.clone()).is_err());
+    assert!(matches!(
+        fixture.db.delete_keyspace(fixture.a.clone()),
+        Err(crate::Error::Poisoned),
+    ));
+    assert!(fixture.db.keyspace_exists("a"));
+
+    assert_eq!((some("first"), some("first")), fixture.after_power_loss()?);
+    Ok(())
+}
+
+/// Commits and flushes go on while keyspaces are created and deleted.
+#[test]
+fn delete_and_write_at_the_same_time() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let db = Database::builder(&folder).open()?;
+    let keyspace = db.keyspace("a", KeyspaceCreateOptions::default)?;
+
+    std::thread::scope(|scope| -> crate::Result<()> {
+        let writers = [0_u8, 1].map(|writer| {
+            let (db, keyspace) = (&db, &keyspace);
+            scope.spawn(move || -> crate::Result<()> {
+                for i in 0..200_u32 {
+                    let mut batch = db.batch();
+                    batch.insert(
+                        keyspace,
+                        [&[writer][..], &i.to_be_bytes()].concat(),
+                        "value",
+                    );
+                    batch.commit()?;
+                    if i % 50 == 0 {
+                        keyspace.rotate_memtable()?;
+                        db.persist(crate::PersistMode::SyncAll)?;
+                    }
+                }
+                Ok(())
+            })
+        });
+
+        for i in 0..30 {
+            let other = db.keyspace(&format!("other-{i}"), KeyspaceCreateOptions::default)?;
+            other.insert("key", "value")?;
+            other.rotate_memtable()?;
+            db.delete_keyspace(other)?;
+        }
+
+        for writer in writers {
+            writer.join().expect("writer panicked")?;
+        }
+        Ok(())
+    })?;
+
+    assert_eq!(400, keyspace.len()?);
+    assert_eq!(1, db.keyspace_count());
+    Ok(())
+}
+
 /// If a clear fails when it is replayed, the database does not open with the cleared data.
 #[test]
 fn failed_clear_in_recovery_is_reported() -> crate::Result<()> {

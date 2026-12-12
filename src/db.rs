@@ -419,6 +419,27 @@ impl Database {
     /// Will return `Err` if an IO error occurs.
     #[expect(clippy::needless_pass_by_value)]
     pub fn delete_keyspace(&self, handle: Keyspace) -> crate::Result<()> {
+        // IMPORTANT: The keyspace is gone at once, which a power loss does not undo. The writes
+        // before that, to other keyspaces too, must not be lost then, so they are synced, and the
+        // lock is held so that there are no other ones before it is gone.
+        //
+        // NOTE: Lock order is journal, then keyspaces, like in a batch
+        let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+        if self.is_poisoned.is_poisoned() {
+            return Err(crate::Error::Poisoned);
+        }
+
+        journal_writer
+            .persist(PersistMode::SyncAll)
+            .inspect_err(|e| {
+                log::error!(
+                    "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
+                );
+                self.is_poisoned.poison();
+            })?;
+
         self.meta_keyspace.remove_keyspace(&handle.name)?;
 
         handle

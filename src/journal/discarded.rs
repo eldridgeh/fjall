@@ -9,7 +9,10 @@
 //! as they were in the journal, up to the last one that was not zero, and is named
 //! `<number>-<journal ID>-<position>.tail`. The highest number is the newest.
 
-use crate::file::fsync_directory;
+use crate::{
+    file::fsync_directory,
+    step::{step, Step},
+};
 use std::{
     fs::File,
     io::{Error, ErrorKind, Read, Result, Write},
@@ -23,51 +26,6 @@ pub const MAX_COPIES: usize = 4;
 
 /// Copies that there can be at all, if older ones cannot be removed. No other one is made then.
 pub const MAX_LEFTOVER_COPIES: usize = 2 * MAX_COPIES;
-
-/// Where a test stops, as if the process was killed there
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Step {
-    FolderCreated,
-    CopyWritten,
-    CopySynced,
-    CopyNamed,
-    CopyDurable,
-    OldCopyRemoved,
-    JournalTruncated,
-}
-
-impl Step {
-    #[cfg(test)]
-    pub const ALL: [Self; 7] = [
-        Self::FolderCreated,
-        Self::CopyWritten,
-        Self::CopySynced,
-        Self::CopyNamed,
-        Self::CopyDurable,
-        Self::OldCopyRemoved,
-        Self::JournalTruncated,
-    ];
-}
-
-#[cfg(test)]
-thread_local! {
-    pub static STOP_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub fn step(step: Step) -> Result<()> {
-    if STOP_AT.get() == Some(step) {
-        STOP_AT.set(None);
-        return Err(Error::other(format!("test stopped at {step:?}")));
-    }
-    Ok(())
-}
-
-#[cfg(not(test))]
-#[expect(clippy::unnecessary_wraps, reason = "fails in tests")]
-pub fn step(_: Step) -> Result<()> {
-    Ok(())
-}
 
 struct Copy {
     number: u64,

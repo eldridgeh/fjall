@@ -87,6 +87,7 @@ mod builder;
 /// Contains compaction strategies
 pub mod compaction;
 
+mod creation;
 mod db_config;
 
 #[cfg(feature = "__internal_whitebox")]
@@ -95,6 +96,8 @@ pub mod drop;
 
 mod db;
 
+#[cfg(test)]
+mod creation_test;
 #[cfg(test)]
 mod db_test;
 
@@ -120,6 +123,7 @@ mod snapshot;
 mod snapshot_nonce;
 mod snapshot_tracker;
 mod stats;
+mod step;
 mod supervisor;
 
 #[cfg(test)]

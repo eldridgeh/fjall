@@ -5,6 +5,7 @@
 use crate::{
     batch::WriteBatch,
     builder::Openable,
+    creation,
     db_config::Config,
     file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
     flush::manager::FlushManager,
@@ -17,6 +18,7 @@ use crate::{
     snapshot::Snapshot,
     snapshot_tracker::SnapshotTracker,
     stats::Stats,
+    step::{step, Step},
     supervisor::{Supervisor, SupervisorInner},
     version::FormatVersion,
     worker_pool::{WorkerMessage, WorkerPool},
@@ -400,7 +402,7 @@ impl Database {
     /// Should not be user-facing.
     #[doc(hidden)]
     pub fn create_or_recover(config: Config) -> crate::Result<Self> {
-        if config.path.join(VERSION_MARKER).try_exists()? {
+        if creation::has_marker(&config.path)? {
             Self::recover(config)
         } else {
             Self::create_new(config)
@@ -878,11 +880,15 @@ impl Database {
         std::fs::create_dir_all(&config.path)?;
 
         let lock_file = LockedFileGuard::create_new(&config.path.join(LOCK_FILE))?;
+        step(Step::DatabaseLocked)?;
+
+        creation::remove_leftovers(&config.path)?;
 
         let journal_folder_path = &config.path;
         let keyspaces_folder_path = config.path.join(KEYSPACES_FOLDER);
 
         std::fs::create_dir_all(&keyspaces_folder_path)?;
+        step(Step::KeyspacesFolderCreated)?;
 
         let seqno = SequenceNumberCounter::default();
         let visible_seqno = SequenceNumberCounter::default();
@@ -919,20 +925,19 @@ impl Database {
 
         // IMPORTANT: fsync keyspaces folder before writing the version marker
         fsync_directory(&keyspaces_folder_path)?;
+        step(Step::MetaKeyspaceCreated)?;
 
-        let active_journal_path = journal_folder_path.join("0.jnl");
+        let active_journal_path = journal_folder_path.join(creation::FIRST_JOURNAL);
         let journal = Journal::create_new(&active_journal_path)?.with_compression(
             config.journal_compression_type,
             config.journal_compression_threshold,
         );
         let journal = Arc::new(journal);
 
-        // NOTE: Lastly, fsync version marker, which contains the version
-        let mut marker = std::fs::File::create_new(config.path.join(VERSION_MARKER))?;
-        FormatVersion::V3.write_file_header(&mut marker)?;
-        marker.sync_all()?;
+        step(Step::JournalCreated)?;
 
-        fsync_directory(&config.path)?;
+        // NOTE: Lastly, the version marker, which contains the version
+        creation::write_marker(&config.path)?;
 
         let keyspaces = Arc::new(RwLock::default());
 

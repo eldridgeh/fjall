@@ -36,6 +36,14 @@ use std::{
 };
 use writer::Writer;
 
+pub use discarded::FOLDER as DISCARDED_FOLDER;
+
+/// Whether nothing was ever written to a journal, except for the mark that it starts with.
+pub fn is_new(path: &Path) -> crate::Result<bool> {
+    let bytes = JournalReader::new(path)?.read_tail(0)?;
+    Ok(bytes.is_empty() || tail::is_mark(&bytes))
+}
+
 pub struct Journal {
     writer: Mutex<Writer>,
 }

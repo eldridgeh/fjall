@@ -3,13 +3,17 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::{
-    discarded::{self, Step},
+    discarded,
     entry::{RawEntry, END_BYTES},
     guard::Guard,
     reader::JournalReader,
     tail::{self, Tail, Verdict},
 };
-use crate::{keyspace::InternalKeyspaceId, JournalRecoveryError};
+use crate::{
+    keyspace::InternalKeyspaceId,
+    step::{step, Step},
+    JournalRecoveryError,
+};
 use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -279,7 +283,7 @@ impl JournalBatchReader {
         }
 
         self.reader.truncate(start)?;
-        discarded::step(Step::JournalTruncated)?;
+        step(Step::JournalTruncated)?;
 
         Ok(())
     }

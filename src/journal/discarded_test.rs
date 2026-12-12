@@ -2,11 +2,14 @@
 
 use super::{
     batch_reader::{JournalBatchReader, JournalState},
-    discarded::{Step, FOLDER, MAX_COPIES, MAX_LEFTOVER_COPIES, STOP_AT},
+    discarded::{FOLDER, MAX_COPIES, MAX_LEFTOVER_COPIES},
     reader::JournalReader,
     writer::{PersistMode, Writer},
 };
-use crate::Error;
+use crate::{
+    step::{Step, STOP_AT},
+    Error,
+};
 use lsm_tree::ValueType;
 use std::path::{Path, PathBuf};
 use test_log::test;
@@ -103,7 +106,15 @@ fn cut_off_batch_is_not_kept() -> crate::Result<()> {
 /// Stopped at any step, and at the same step again and again, recovery gets to the same end.
 #[test]
 fn stopped_at_every_step() -> crate::Result<()> {
-    for step in Step::ALL {
+    for step in [
+        Step::FolderCreated,
+        Step::CopyWritten,
+        Step::CopySynced,
+        Step::CopyNamed,
+        Step::CopyDurable,
+        Step::OldCopyRemoved,
+        Step::JournalTruncated,
+    ] {
         for stops in 1..=3 {
             let folder = tempfile::tempdir()?;
             let what = format!("stopped {stops} times at {step:?}");

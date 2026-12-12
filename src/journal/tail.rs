@@ -269,6 +269,14 @@ pub fn check_batch(bytes: &[u8], work: &mut usize) -> Result<IntactBatch, NotInt
     }
 }
 
+/// Whether `bytes` are one mark, and nothing else.
+pub fn is_mark(bytes: &[u8]) -> bool {
+    let mut work = usize::MAX;
+    check_batch(bytes, &mut work).is_ok_and(|batch| {
+        batch.len == bytes.len() && batch.guard.is_some_and(|guard| guard.item_count == 1)
+    })
+}
+
 fn spend(work: &mut usize, amount: usize) -> Result<(), NotIntact> {
     *work = work.saturating_sub(amount);
     if *work == 0 {

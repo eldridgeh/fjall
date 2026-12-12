@@ -78,18 +78,11 @@ fn create(path: &Path) -> crate::Result<()> {
 fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("db");
-    let mut lap = Instant::now();
-    let mut measure = |what: &str| {
-        eprintln!("MEASURE many keyspaces, {what}: {:.2?}", lap.elapsed());
-        lap = Instant::now();
-    };
     create(&path)?;
-    measure("created");
 
     // Without workers, everything stays in the queue
     {
         let db = open(&path, 0)?;
-        measure("opened without workers");
         let keyspaces = keyspaces(&db);
         assert_eq!(KEYSPACES as usize, keyspaces.len());
         assert!(keyspaces
@@ -105,10 +98,8 @@ fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
         batch.commit()?;
         db.supervisor.journal.get_writer()?.rotate()?;
     }
-    measure("written and closed");
 
     let db = open(&path, 3)?;
-    measure("opened with workers");
     let keyspaces = keyspaces(&db);
     for keyspace in &keyspaces {
         assert_eq!(Some("new value".as_bytes().into()), keyspace.get("key")?);
@@ -122,7 +113,6 @@ fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
             .count()
             >= 10
     });
-    measure("ten are flushed");
     Ok(())
 }
 

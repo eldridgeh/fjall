@@ -205,7 +205,17 @@ macro_rules! fill_journals {
         db.persist($fjall::PersistMode::SyncAll)
             .expect("should sync");
         large.rotate_memtable_and_wait().expect("should flush");
-        assert!(db.journal_count() > 1, "should have a sealed journal");
+
+        // The last flush seals the journal, because there is more than 64 MB in it. In 3.1.13 it
+        // may not have done so yet: if another flush took its memtable along, nothing waits for it.
+        let start = std::time::Instant::now();
+        while db.journal_count() == 1 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "should have a sealed journal",
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }};
 }
 

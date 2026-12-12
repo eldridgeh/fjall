@@ -1,4 +1,7 @@
 //! Journals are compatible with releases that do not write batch guards, in both directions.
+//!
+//! This is tested with 3.1.13. 3.0.0 and 3.0.1 do not know the marker that a clear writes, and cut
+//! off a journal there, no matter which release wrote it.
 
 use fjall::{Database, Error, KeyspaceCreateOptions, PersistMode};
 use std::path::Path;

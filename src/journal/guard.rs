@@ -20,6 +20,9 @@ const KEY: &[u8] = b"batch";
 /// batch and skips it, because ID 0 is never the ID of a named keyspace. So older releases can
 /// open a journal that has guards, and batches they write, without one, are still accepted.
 ///
+/// This does not help 3.0.0 and 3.0.1 with a journal that has a [`Clear`](super::entry::Entry)
+/// marker. They do not know it, whether there are guards or not, and cut the journal off there.
+///
 /// A batch that has no other item is a mark. One is written after a sync, and says how much of
 /// the journal was synced.
 ///

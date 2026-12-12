@@ -45,22 +45,14 @@ thread_local! {
     static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
 }
 
-fn with(f: impl FnOnce(&mut Disk)) {
-    DISK.with_borrow_mut(|disk| {
-        if let Some(disk) = disk {
-            f(disk);
-        }
-    });
+/// Returns whether this takes the place of the disk, on this thread.
+fn with(f: impl FnOnce(&mut Disk)) -> bool {
+    DISK.with_borrow_mut(|disk| disk.as_mut().map(f).is_some())
 }
 
 /// Starts to record, before any file exists.
 pub fn start() {
     DISK.set(Some(Disk::default()));
-}
-
-/// Whether this takes the place of the disk, on this thread.
-pub fn is_started() -> bool {
-    DISK.with_borrow(Option::is_some)
 }
 
 /// Starts to record with the files of a process that stopped. All of them are on the disk.
@@ -107,16 +99,30 @@ pub fn wrote(path: &Path, range: Range<u64>) {
     });
 }
 
-pub fn synced(path: &Path) {
+/// Returns whether this takes the place of the disk. Only for `file::sync_file`.
+pub fn synced(path: &Path) -> bool {
     with(|disk| {
         let current = std::fs::read(path).expect("should read file");
         let file = disk.files.entry(path.into()).or_default();
+
+        // What is written is only known for journals
+        if !is_journal(path) {
+            file.synced = current;
+            return;
+        }
         file.synced.resize(current.len(), 0);
 
         for range in std::mem::take(&mut file.pending) {
             copy(&current, &mut file.synced, range);
         }
-    });
+    })
+}
+
+/// What is certain to be on the disk of a file that was synced
+pub fn synced_contents(path: &Path) -> Option<Vec<u8>> {
+    let mut contents = None;
+    with(|disk| contents = disk.files.get(path).map(|file| file.synced.clone()));
+    contents
 }
 
 pub fn sync_failed(path: &Path) {
@@ -125,11 +131,12 @@ pub fn sync_failed(path: &Path) {
     });
 }
 
-pub fn folder_synced(path: &Path) {
+/// Returns whether this takes the place of the disk. Only for `file::fsync_directory`.
+pub fn folder_synced(path: &Path) -> bool {
     with(|disk| {
         disk.folders.insert(path.into(), names(path));
         disk.replaced.retain(|file, _| file.parent() != Some(path));
-    });
+    })
 }
 
 /// The names that a folder had when it was last synced

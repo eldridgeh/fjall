@@ -82,7 +82,7 @@ pub fn keep(journal: &Path, position: u64, bytes: &[u8]) -> Result<PathBuf> {
             let mut file = File::create(&unfinished)?;
             file.write_all(bytes)?;
             step(Step::CopyWritten)?;
-            sync_file(&file, File::sync_all)?;
+            sync_file(&file, &unfinished, File::sync_all)?;
             drop(file);
             step(Step::CopySynced)?;
 

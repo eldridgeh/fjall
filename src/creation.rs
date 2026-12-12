@@ -10,7 +10,8 @@
 
 use crate::{
     file::{
-        fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER, MAGIC_BYTES, VERSION_MARKER,
+        fsync_directory, sync_file, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER, MAGIC_BYTES,
+        VERSION_MARKER,
     },
     journal,
     step::{step, Step},
@@ -73,7 +74,7 @@ pub fn write_marker(database: &Path) -> crate::Result<()> {
     FormatVersion::V3.write_file_header(&mut marker)?;
     marker.flush()?;
     step(Step::MarkerWritten)?;
-    marker.sync_all()?;
+    sync_file(&marker, &unfinished, std::fs::File::sync_all)?;
     drop(marker);
     step(Step::MarkerSynced)?;
 

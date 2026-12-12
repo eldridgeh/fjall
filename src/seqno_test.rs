@@ -2,6 +2,7 @@
 
 use crate::{
     ingestion_test::{flush, open},
+    test_disk,
     test_parts::{in_parts, Part},
     AbstractTree, Database, Keyspace,
 };
@@ -88,11 +89,14 @@ fn clear_is_counted() -> crate::Result<()> {
 in_parts!(
     opens_where_seqnos_went_back,
     check_opens_where_seqnos_went_back,
-    8
+    16
 );
 
 /// An earlier version cleared the keyspace, was opened again, and wrote more with lower seqnos.
 fn check_opens_where_seqnos_went_back(mut part: Part) -> crate::Result<()> {
+    // Nothing loses power here, so the journals do not have to be synced
+    test_disk::start();
+
     for case in 0..32_u8 {
         if !part.has_next() {
             continue;

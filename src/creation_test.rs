@@ -1,11 +1,13 @@
 //! A creation that stopped is finished at the next open, and data is never taken for one.
 
 use crate::{
+    file::KEYSPACES_FOLDER,
     step::{Step, STOP_AT},
+    test_disk,
     test_parts::{in_parts, Part},
     Database, Error, KeyspaceCreateOptions, PersistMode,
 };
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 use test_log::test;
 
 /// All files in a folder, with what is in them
@@ -189,5 +191,47 @@ fn other_files_are_left_alone() -> crate::Result<()> {
     assert_works(folder.path(), "with other files")?;
 
     assert_eq!(b"{}", &*std::fs::read(folder.path().join("settings.json"))?);
+    Ok(())
+}
+
+/// Nothing is named or written before what it stands on is synced. A model of the disk says what
+/// was synced when the creation stopped.
+#[test]
+fn creation_syncs_every_step() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("db");
+    let keyspaces = path.join(KEYSPACES_FOLDER);
+    let has = |folder: &Path, name: &str| {
+        test_disk::synced_names(folder).is_some_and(|names| names.contains(OsStr::new(name)))
+    };
+    let stop_at = |step| {
+        STOP_AT.set(Some(step));
+        assert!(Database::builder(&path).open().is_err());
+        assert_eq!(None, STOP_AT.take(), "should have stopped at {step:?}");
+    };
+    test_disk::start();
+
+    stop_at(Step::MetaKeyspaceCreated);
+    assert!(has(&keyspaces, "0"));
+
+    stop_at(Step::JournalCreated);
+    assert!(has(&path, "0.jnl"));
+
+    // The journal is removed first, and must not come back
+    stop_at(Step::KeyspacesFolderCreated);
+    assert!(!has(&path, "0.jnl"));
+
+    stop_at(Step::MarkerSynced);
+    let marker = path.join("version.unfinished");
+    assert_eq!(
+        Some(std::fs::read(&marker)?),
+        test_disk::synced_contents(&marker)
+    );
+
+    let db = Database::builder(&path).open()?;
+    assert!(has(&path, "version"));
+
+    let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
+    assert!(has(&keyspaces, &keyspace.id().to_string()));
     Ok(())
 }

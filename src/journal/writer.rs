@@ -385,18 +385,13 @@ impl Writer {
             File::sync_all
         };
 
-        sync_file(file, sync).inspect_err(|e| {
+        sync_file(file, &self.path, sync).inspect_err(|e| {
             self.is_broken = true;
             log::error!(
                 "Failed to sync journal file at {} with mode={mode:?}: {e:?}",
                 self.path.display(),
             );
-        })?;
-
-        #[cfg(test)]
-        crate::test_disk::synced(&self.path);
-
-        Ok(())
+        })
     }
 
     /// Hands the written bytes to the operating system.

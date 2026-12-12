@@ -158,7 +158,7 @@ mod tests {
     in_parts!(
         tables_are_the_same_as_from_lsm_tree,
         check_tables_are_the_same_as_from_lsm_tree,
-        4
+        8
     );
 
     /// Writes random versions of a few keys to two trees, and flushes one with lsm-tree.

@@ -259,7 +259,33 @@ fn removed_copies_stay_removed() -> crate::Result<()> {
             test_disk::synced_names(&copies).expect("should be synced"),
         );
         assert!(test_disk::names(&copies).len() <= MAX_COPIES);
+        let database = test_disk::synced_names(folder.path()).expect("should be synced");
+        assert!(database.contains(std::ffi::OsStr::new(FOLDER)));
     }
+    Ok(())
+}
+
+/// The copy is on the disk before it has its name, and the journal once it is cut off.
+#[test]
+fn copy_and_journal_are_synced() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    test_disk::start();
+    let (_, tail) = torn_journal(&path, 1)?;
+
+    STOP_AT.set(Some(Step::CopySynced));
+    assert!(recover(&path).is_err());
+    assert_eq!(None, STOP_AT.take());
+    let copy = folder.path().join(FOLDER).join("unfinished");
+    assert!(std::fs::read(&copy)?.starts_with(&tail));
+    assert_eq!(
+        Some(std::fs::read(&copy)?),
+        test_disk::synced_contents(&copy)
+    );
+
+    assert_eq!(vec![100], recover(&path)?);
+    let journal = test_disk::synced_contents(&path).expect("should be synced");
+    assert_eq!(std::fs::read(&path)?.len(), journal.len());
     Ok(())
 }
 

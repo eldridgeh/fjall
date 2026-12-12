@@ -31,7 +31,7 @@ impl Part {
     }
 }
 
-/// Makes a module with 4 or 8 tests, which call `$check` with a [`Part`] of the cases each.
+/// Makes a module with 4, 8 or 16 tests, which call `$check` with a [`Part`] of the cases each.
 macro_rules! in_parts {
     ($name:ident, $check:ident, 4) => {
         crate::test_parts::in_parts!(@$name, $check, 4, part_0 0, part_1 1, part_2 2, part_3 3);
@@ -39,6 +39,11 @@ macro_rules! in_parts {
     ($name:ident, $check:ident, 8) => {
         crate::test_parts::in_parts!(@$name, $check, 8, part_0 0, part_1 1, part_2 2, part_3 3,
             part_4 4, part_5 5, part_6 6, part_7 7);
+    };
+    ($name:ident, $check:ident, 16) => {
+        crate::test_parts::in_parts!(@$name, $check, 16, part_00 0, part_01 1, part_02 2,
+            part_03 3, part_04 4, part_05 5, part_06 6, part_07 7, part_08 8, part_09 9,
+            part_10 10, part_11 11, part_12 12, part_13 13, part_14 14, part_15 15);
     };
     (@$name:ident, $check:ident, $count:literal, $($test:ident $part:literal),*) => {
         mod $name {

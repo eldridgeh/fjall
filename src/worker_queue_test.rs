@@ -56,20 +56,40 @@ fn wait_until(what: &str, is_done: impl Fn() -> bool) {
     }
 }
 
-/// Creates one keyspace with a table in level 0, and the others as copies of it.
-fn create(path: &Path) -> crate::Result<()> {
+/// Creates one keyspace with a table in level 0, and the others as copies of it. The next process
+/// recovers another write to each of them as a sealed memtable.
+fn create(path: &Path, count: u64) -> crate::Result<()> {
     let db = open(path, 0)?;
     let first = db.keyspace("first", KeyspaceCreateOptions::default)?;
     first.insert("key", "value")?;
     first.rotate_memtable()?;
     flush(&db, &first)?;
 
-    let ids = first.id() + 1..first.id() + KEYSPACES;
+    let ids = first.id() + 1..first.id() + count;
     let folder = first.path().parent().expect("should have parent");
     for id in ids.clone() {
         copy(first.path(), &folder.join(id.to_string()))?;
     }
-    db.meta_keyspace.add_copies(&first, ids)
+    db.meta_keyspace.add_copies(&first, ids)?;
+    drop((first, db));
+
+    // Without workers, everything stays in the queue
+    let db = open(path, 0)?;
+    let keyspaces = keyspaces(&db);
+    assert_eq!(count as usize, keyspaces.len());
+    assert!(keyspaces
+        .iter()
+        .all(|keyspace| keyspace.tree.l0_run_count() > 0));
+    assert_eq!(count as usize, db.worker_pool.rx.len());
+
+    // It is recovered like that because it is in a sealed journal
+    let mut batch = db.batch();
+    for keyspace in &keyspaces {
+        batch.insert(keyspace, "key", "new value");
+    }
+    batch.commit()?;
+    db.supervisor.journal.get_writer()?.rotate()?;
+    Ok(())
 }
 
 /// First every keyspace has a table in level 0 that may have to be compacted, then a sealed
@@ -78,26 +98,7 @@ fn create(path: &Path) -> crate::Result<()> {
 fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("db");
-    create(&path)?;
-
-    // Without workers, everything stays in the queue
-    {
-        let db = open(&path, 0)?;
-        let keyspaces = keyspaces(&db);
-        assert_eq!(KEYSPACES as usize, keyspaces.len());
-        assert!(keyspaces
-            .iter()
-            .all(|keyspace| keyspace.tree.l0_run_count() > 0));
-        assert_eq!(KEYSPACES as usize, db.worker_pool.rx.len());
-
-        // The next process recovers this as sealed memtables, because it is in a sealed journal
-        let mut batch = db.batch();
-        for keyspace in &keyspaces {
-            batch.insert(keyspace, "key", "new value");
-        }
-        batch.commit()?;
-        db.supervisor.journal.get_writer()?.rotate()?;
-    }
+    create(&path, KEYSPACES)?;
 
     let db = open(&path, 3)?;
     let keyspaces = keyspaces(&db);
@@ -105,7 +106,8 @@ fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
         assert_eq!(Some("new value".as_bytes().into()), keyspace.get("key")?);
     }
 
-    // Not until all of them are flushed, because each one is synced several times
+    // Not until all of them are flushed, because each one is synced several times. The next test
+    // does that
     wait_until("flushing", || {
         keyspaces
             .iter()
@@ -113,6 +115,48 @@ fn open_with_work_for_many_keyspaces() -> crate::Result<()> {
             .count()
             >= 10
     });
+    Ok(())
+}
+
+/// The same with few keyspaces, until there is nothing left to do.
+#[test]
+fn all_work_from_before_the_open_is_done() -> crate::Result<()> {
+    const FEW_KEYSPACES: u64 = 30;
+
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("db");
+    create(&path, FEW_KEYSPACES)?;
+
+    // First what is queued, and then what the workers make of it
+    {
+        let db = open(&path, 0)?;
+        let keyspaces = keyspaces(&db);
+        assert!(keyspaces
+            .iter()
+            .all(|keyspace| keyspace.tree.sealed_memtable_count() == 1));
+        assert_eq!(FEW_KEYSPACES as usize, db.supervisor.flush_manager.len());
+        assert_eq!(2, db.journal_count());
+    }
+
+    let db = open(&path, 3)?;
+    let keyspaces = keyspaces(&db);
+    assert_eq!(FEW_KEYSPACES as usize, keyspaces.len());
+    wait_until("the work", || {
+        db.worker_pool.rx.is_empty()
+            && db.supervisor.flush_manager.is_empty()
+            && !db.supervisor.flush_manager.is_running()
+            && keyspaces.iter().all(|keyspace| {
+                keyspace.tree.sealed_memtable_count() == 0 && keyspace.pending_compactions() == 0
+            })
+    });
+
+    for keyspace in &keyspaces {
+        assert!(keyspace.sealed_memtables.all().is_empty());
+        assert!(keyspace.tree.active_memtable().is_empty());
+        assert_eq!(Some("new value".as_bytes().into()), keyspace.get("key")?);
+    }
+    // All of it is in tables, so the sealed journal is gone
+    assert_eq!(1, db.journal_count());
     Ok(())
 }
 

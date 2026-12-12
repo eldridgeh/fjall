@@ -149,10 +149,7 @@ impl JournalReader {
             pos += len as u64;
         }
 
-        sync_file(file, File::sync_all)?;
-
-        #[cfg(test)]
-        crate::test_disk::synced(&self.path);
+        sync_file(file, &self.path, File::sync_all)?;
 
         Ok(())
     }
@@ -169,11 +166,8 @@ impl JournalReader {
         if self.len != pos {
             log::debug!("Truncating journal {} to {pos}", self.path.display());
             self.reader.get_mut().set_len(pos)?;
-            sync_file(self.reader.get_ref(), File::sync_all)?;
+            sync_file(self.reader.get_ref(), &self.path, File::sync_all)?;
             self.len = pos;
-
-            #[cfg(test)]
-            crate::test_disk::synced(&self.path);
         }
         Ok(())
     }

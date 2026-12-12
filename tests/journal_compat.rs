@@ -314,7 +314,7 @@ fn released_ignores_discarded_journal_tails() -> fjall::Result<()> {
     Ok(())
 }
 
-/// In four tests, because every bit needs a database to open.
+/// In eight tests, because every bit needs a database to open.
 #[test]
 fn journal_start_marker_is_checked_1() -> fjall::Result<()> {
     check_start_markers(0)
@@ -333,6 +333,26 @@ fn journal_start_marker_is_checked_3() -> fjall::Result<()> {
 #[test]
 fn journal_start_marker_is_checked_4() -> fjall::Result<()> {
     check_start_markers(3)
+}
+
+#[test]
+fn journal_start_marker_is_checked_5() -> fjall::Result<()> {
+    check_start_markers(4)
+}
+
+#[test]
+fn journal_start_marker_is_checked_6() -> fjall::Result<()> {
+    check_start_markers(5)
+}
+
+#[test]
+fn journal_start_marker_is_checked_7() -> fjall::Result<()> {
+    check_start_markers(6)
+}
+
+#[test]
+fn journal_start_marker_is_checked_8() -> fjall::Result<()> {
+    check_start_markers(7)
 }
 
 /// A damaged start marker is never replayed, see upstream issue 364.
@@ -368,7 +388,7 @@ fn check_start_markers(part: usize) -> fjall::Result<()> {
         for at in start..start + START_BYTES {
             for bit in 0..8 {
                 case += 1;
-                if case % 4 != part {
+                if case % 8 != part {
                     continue;
                 }
 

@@ -381,7 +381,7 @@ fn nothing_is_written_to_a_deleted_keyspace() -> crate::Result<()> {
 in_parts!(
     delete_and_write_at_the_same_time,
     check_delete_and_write_at_the_same_time,
-    4
+    8
 );
 
 /// Commits and flushes go on while keyspaces are created and deleted.

@@ -21,8 +21,6 @@ mod format_test;
 #[cfg(test)]
 mod lock_test;
 #[cfg(test)]
-mod phases_test;
-#[cfg(test)]
 mod power_loss_test;
 #[cfg(test)]
 mod tail_test;

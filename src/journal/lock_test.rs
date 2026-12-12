@@ -112,9 +112,13 @@ fn lock_is_handed_over_after_a_sync_only() -> crate::Result<()> {
 ///
 /// How many syncs a deletion has to wait for does not depend on how long they take. The one that
 /// goes on has to end, and if the deletion came before it waited for that, one more.
+///
+/// There are few deletions because each one syncs several times, which takes much longer while
+/// another thread keeps the disk busy, whatever file that one syncs: on Windows in CI, a sync takes
+/// 16 ms then instead of 2 to 4, and creating and deleting a keyspace 200 ms instead of 50 to 90.
 #[test]
 fn deletion_gets_the_journal_beside_a_busy_writer() -> crate::Result<()> {
-    const DELETIONS: usize = 21;
+    const DELETIONS: usize = 7;
 
     let folder = tempfile::tempdir()?;
     let db = Database::builder(&folder).open()?;

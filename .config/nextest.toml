@@ -1,6 +1,11 @@
 [profile.default]
 slow-timeout = { period = "5s", terminate-after = 3 }
 
+# On GitHub's Windows runners, any test that uses the disk can run into this limit while Microsoft
+# Defender installs an update of its signatures. That happened on three of four runners that were
+# watched: `MpSigStub` was busy for 26 s, and writes took 30 to 270 ms instead of 1 to 10 for the
+# half minute around its end. Tests of 1 to 5 s took longer than 15 s then.
+
 # The #336 churn test creates and deletes 300 keyspaces: 1.6-4.3 s on Linux and 9.3 s on
 # macOS in CI, past the default 15 s limit on Windows, where file creation is slower.
 [[profile.default.overrides]]

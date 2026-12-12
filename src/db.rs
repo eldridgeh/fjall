@@ -430,16 +430,10 @@ impl Database {
         //
         // Every write and every sync waits for that lock, so it is only held for these two.
         let changes = self.meta_keyspace.lock_changes();
-        #[cfg(test)]
-        crate::step::mark("lock: changes");
-
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
         #[cfg(test)]
         crate::step::reached(Step::DeletionHasJournal);
-
-        #[cfg(test)]
-        crate::step::mark("lock: journal");
 
         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
         if self.is_poisoned.is_poisoned() {
@@ -460,9 +454,6 @@ impl Database {
                 self.is_poisoned.poison();
             })?;
 
-        #[cfg(test)]
-        crate::step::mark("journal sync");
-
         // IMPORTANT: The keyspace may be gone even if this fails, because what fails can be the last
         // sync. Then everything that is written to it from now on would be gone too.
         self.meta_keyspace
@@ -474,9 +465,6 @@ impl Database {
                 self.is_poisoned.poison();
             })?;
 
-        #[cfg(test)]
-        crate::step::mark("meta table");
-
         handle.is_deleted.store(true, Ordering::Release);
         drop(journal_writer);
 
@@ -486,13 +474,7 @@ impl Database {
             .expect("lock is poisoned")
             .remove(&handle.name);
 
-        #[cfg(test)]
-        crate::step::mark("lock: keyspaces");
-
         self.meta_keyspace.maintenance(&changes);
-
-        #[cfg(test)]
-        crate::step::mark("meta compaction");
 
         Ok(())
     }
@@ -535,10 +517,6 @@ impl Database {
         assert!(is_valid_keyspace_name(name));
 
         let changes = self.meta_keyspace.lock_changes();
-
-        #[cfg(test)]
-        crate::step::mark("lock: changes");
-
         let existing = self
             .supervisor
             .keyspaces
@@ -568,19 +546,10 @@ impl Database {
 
             let handle = Keyspace::create_new(keyspace_id, self, name.clone(), opts)?;
 
-            #[cfg(test)]
-            crate::step::mark("tree created");
-
             self.meta_keyspace
                 .create_keyspace(keyspace_id, &name, handle.clone(), &changes)?;
 
-            #[cfg(test)]
-            crate::step::mark("lock: keyspaces");
-
             self.meta_keyspace.maintenance(&changes);
-
-            #[cfg(test)]
-            crate::step::mark("meta compaction");
 
             #[cfg(feature = "__internal_whitebox")]
             crate::drop::increment_drop_counter();

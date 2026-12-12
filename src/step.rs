@@ -70,14 +70,3 @@ pub fn step(step: Step) -> std::io::Result<()> {
 pub fn step(_: Step) -> std::io::Result<()> {
     Ok(())
 }
-
-#[cfg(test)]
-thread_local! {
-    pub static MARKS: std::cell::RefCell<Vec<(&'static str, std::time::Instant)>> = const { std::cell::RefCell::new(vec![]) };
-}
-
-/// Temporary: what went before this took until now.
-#[cfg(test)]
-pub fn mark(what: &'static str) {
-    MARKS.with_borrow_mut(|marks| marks.push((what, std::time::Instant::now())));
-}

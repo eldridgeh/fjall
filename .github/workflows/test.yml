@@ -61,6 +61,8 @@ jobs:
   test:
     timeout-minutes: 20
     strategy:
+      # One run shows everything that fails, on every system
+      fail-fast: false
       matrix:
         rust_version:
           - stable
@@ -100,7 +102,7 @@ jobs:
         env:
           RUST_LOG: trace
       - name: Run tests
-        run: cargo nextest run --features lz4
+        run: cargo nextest run --features lz4 --no-fail-fast
       - name: Run doc tests
         run: cargo test --doc
   codecov:

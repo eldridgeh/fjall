@@ -3,6 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::Journal;
+use crate::file::fsync_directory;
 use lsm_tree::CompressionType;
 use std::path::{Path, PathBuf};
 
@@ -69,6 +70,14 @@ pub fn recover_journals<P: AsRef<Path>>(
     journal_fragments.sort_by_key(|(a, _)| *a);
 
     log::trace!("Recovered {journal_fragments:#?}");
+
+    // IMPORTANT: fsync folder on Unix
+    //
+    // The process may have stopped after it created the last journal, and before it synced the
+    // folder. What is written to that journal would then be lost with its name.
+    if !journal_fragments.is_empty() {
+        fsync_directory(path)?;
+    }
 
     Ok(match journal_fragments.pop() {
         Some((_, active)) => RecoveryResult {

@@ -19,7 +19,12 @@ use std::{
 use xxhash_rust::xxh3::Xxh3;
 
 // TODO: this should be a database configuration
+#[cfg(not(test))]
 pub const PRE_ALLOCATED_BYTES: u64 = 64 * 1_024 * 1_024;
+
+// Tests read journals as a whole, many times
+#[cfg(test)]
+pub const PRE_ALLOCATED_BYTES: u64 = 256 * 1_024;
 
 pub const JOURNAL_BUFFER_BYTES: usize = 8 * 1_024;
 
@@ -114,6 +119,17 @@ impl Writer {
         if self.is_broken {
             return Err(crate::Error::Poisoned);
         }
+        Ok(())
+    }
+
+    /// Leaves the journal as if the process was killed: what was not handed to the operating
+    /// system is gone, and nothing is synced.
+    #[cfg(test)]
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        let file = self.file.get_ref().try_clone()?;
+        let killed = std::mem::replace(&mut self.file, BufWriter::new(file));
+        drop(killed.into_parts());
+        self.is_broken = true;
         Ok(())
     }
 

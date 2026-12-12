@@ -15,11 +15,13 @@ platform = 'cfg(windows)'
 filter = 'test(=worker_queue_test::open_with_work_for_many_keyspaces)'
 slow-timeout = { period = "30s", terminate-after = 3 }
 
-# These keep all cores and the disk busy with threads of their own, so they run without other tests
-# beside them. Next to them, a test that takes 6-9 s alone ran into the limit of 15 s on macOS.
+# The first two keep all cores and the disk busy with threads of their own, so they run without other
+# tests beside them. The last one takes 6-9 s alone on macOS, and ran into the limit of 15 s there
+# next to others, so it does too.
 [[profile.default.overrides]]
 filter = """
 test(=worker_queue_test::open_with_work_for_many_keyspaces)
 | binary(batch_snapshot_atomicity)
+| test(=tx::optimistic::oracle::tests::oracle_committed_txns_does_not_leak)
 """
 threads-required = "num-test-threads"

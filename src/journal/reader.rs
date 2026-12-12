@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::entry::{Entry, Tag};
+use super::entry::{RawEntry, Tag};
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -64,7 +64,7 @@ impl JournalReader {
     }
 
     /// Reads the next entry, adding its bytes as they are on disk to `hasher`.
-    pub(crate) fn read_entry(&mut self, hasher: &mut Xxh3) -> crate::Result<Entry> {
+    pub(crate) fn read_entry(&mut self, hasher: &mut Xxh3) -> crate::Result<RawEntry> {
         let mut tag = [0; 1];
         self.read_raw(&mut tag)?;
         hasher.update(&tag);
@@ -78,7 +78,7 @@ impl JournalReader {
             hasher,
             pos: &mut self.pos,
         };
-        Entry::decode_body(tag, &mut reader, remaining)
+        RawEntry::decode_body(tag, &mut reader, remaining)
     }
 
     /// Reads bytes as they are on disk.

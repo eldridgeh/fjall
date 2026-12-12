@@ -4,12 +4,12 @@
 
 use super::{
     discarded::{self, Step},
-    entry::END_BYTES,
+    entry::{RawEntry, END_BYTES},
     guard::Guard,
     reader::JournalReader,
     tail::{self, Tail, Verdict},
 };
-use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
+use crate::{keyspace::InternalKeyspaceId, JournalRecoveryError};
 use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -141,7 +141,7 @@ impl JournalBatchReader {
         Ok(())
     }
 
-    fn read_entry(&mut self, hasher: &mut Xxh3) -> Result<Entry, Stop> {
+    fn read_entry(&mut self, hasher: &mut Xxh3) -> Result<RawEntry, Stop> {
         self.reader
             .read_entry(hasher)
             .map_err(|e| stop(e, self.reader.pos()))
@@ -149,44 +149,28 @@ impl JournalBatchReader {
 
     fn read_batch(&mut self) -> Result<Batch, Stop> {
         // The checksum covers the items only
-        let Entry::Start { item_count, seqno } = self.read_entry(&mut Xxh3::new())? else {
+        let RawEntry::Start { item_count, seqno } = self.read_entry(&mut Xxh3::new())? else {
             return Err(self.no_batch(JournalRecoveryError::InvalidEntry));
         };
 
         let mut hasher = Xxh3::new();
-        let mut items = Vec::with_capacity(10);
+        let mut raw_items = Vec::with_capacity(10);
         let mut cleared_keyspaces = Vec::new();
 
         let mut guard = None;
 
         for i in 0..item_count {
             match self.read_entry(&mut hasher)? {
-                Entry::Item {
-                    keyspace_id,
-                    key,
-                    value,
-                    ..
-                } if i == 0 && Guard::is_guard(keyspace_id, &key) => {
-                    guard = Guard::decode(&value)
+                RawEntry::Item(item) if i == 0 && Guard::is_guard(item.keyspace_id, &item.key) => {
+                    guard = Guard::decode(&item.on_disk_value)
                         .filter(|guard| (guard.item_count, guard.seqno) == (item_count, seqno));
                     if guard.is_none() {
                         return Err(self.no_batch(JournalRecoveryError::ChecksumMismatch));
                     }
                 }
-                Entry::Item {
-                    keyspace_id,
-                    key,
-                    value,
-                    value_type,
-                    compression: _,
-                } => items.push(ReadBatchItem {
-                    keyspace_id,
-                    key,
-                    value,
-                    value_type,
-                }),
-                Entry::Clear { keyspace_id } => cleared_keyspaces.push(keyspace_id),
-                Entry::Start { .. } | Entry::End(_) => {
+                RawEntry::Item(item) => raw_items.push(item),
+                RawEntry::Clear { keyspace_id } => cleared_keyspaces.push(keyspace_id),
+                RawEntry::Start { .. } | RawEntry::End => {
                     return Err(self.no_batch(JournalRecoveryError::InsufficientLength));
                 }
             }
@@ -204,6 +188,22 @@ impl JournalBatchReader {
         if checksum != hasher.digest() {
             return Err(self.no_batch(JournalRecoveryError::ChecksumMismatch));
         }
+
+        // The batch is what was written, so if it cannot be decoded, it is not damaged: this
+        // version does not know how, and must not cut it off
+        let items = raw_items
+            .into_iter()
+            .map(|item| {
+                let (keyspace_id, key, value, value_type) = item.decode()?;
+                Ok(ReadBatchItem {
+                    keyspace_id,
+                    key,
+                    value,
+                    value_type,
+                })
+            })
+            .collect::<crate::Result<Vec<_>>>()
+            .map_err(Stop::Failed)?;
 
         self.last_valid_pos = self.reader.pos();
         self.is_key_current = guard.is_some();

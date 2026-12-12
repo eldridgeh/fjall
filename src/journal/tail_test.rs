@@ -521,6 +521,66 @@ fn sealed_journal() -> crate::Result<()> {
     assert_refused(&missing_page, JournalState::Sealed, ANY, "missing page")
 }
 
+/// Nothing is decompressed before its checksum is checked, so damage to a compressed value is a
+/// wrong checksum, whatever the decompression would make of it. A batch that matches its checksum
+/// and cannot be decoded is not cut off either.
+#[test]
+#[cfg(feature = "lz4")]
+fn damaged_compressed_value() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let value = b"compressible ".repeat(1_000);
+    let mut item = Entry::Item {
+        keyspace_id: 1,
+        key: (*b"a").into(),
+        value: value.clone().into(),
+        value_type: ValueType::Value,
+        compression: CompressionType::Lz4,
+    }
+    .encode_into_vec();
+
+    let batch = |item: &[u8]| {
+        let start = Entry::Start {
+            item_count: 1,
+            seqno: 100,
+        };
+        let end = Entry::End(xxh3_64(item));
+        [
+            start.encode_into_vec(),
+            item.to_vec(),
+            end.encode_into_vec(),
+        ]
+        .concat()
+    };
+    let intact = batch(&item);
+
+    std::fs::write(&path, &intact)?;
+    let mut reader = JournalBatchReader::new(JournalReader::new(&path)?, JournalState::Active);
+    let read = reader.next().expect("should have a batch")?;
+    assert_eq!(value, &*read.items[0].value);
+
+    let on_disk_value = START_BYTES + ITEM_HEADER_BYTES + 1;
+    for at in on_disk_value..intact.len() - END_BYTES {
+        for bit in 0..8 {
+            let mut bytes = intact.clone();
+            bytes[at] ^= 1 << bit;
+            assert_refused(
+                &bytes,
+                JournalState::Active,
+                &[JournalRecoveryError::ChecksumMismatch],
+                &format!("bit {bit} of byte {at}"),
+            )?;
+        }
+    }
+
+    // An unknown compression, with the right checksum
+    item[2] = 77;
+    let recovered = recover(&batch(&item), JournalState::Active)?;
+    assert!(matches!(recovered.error, Some(Error::Storage(_))));
+    assert_eq!(batch(&item), recovered.bytes);
+    Ok(())
+}
+
 /// Older releases leave no marks, so only what an unfinished write looks like is discarded.
 #[test]
 fn journal_without_guards() -> crate::Result<()> {

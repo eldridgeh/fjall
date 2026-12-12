@@ -28,6 +28,8 @@ pub enum Entry {
         item_count: u32,
         seqno: SeqNo,
     },
+    /// The writer uses [`serialize_marker_item`] instead, which does not copy the value
+    #[cfg(test)]
     Item {
         keyspace_id: InternalKeyspaceId,
         key: UserKey,
@@ -139,15 +141,14 @@ impl Entry {
     }
 
     pub(crate) fn encode_into<W: Write>(&self, writer: &mut W) -> Result<(), crate::Error> {
-        use Entry::{Clear, End, Item, Start};
-
         match self {
-            Start { item_count, seqno } => {
+            Self::Start { item_count, seqno } => {
                 writer.write_u8(Tag::Start.into())?;
                 writer.write_u32::<LittleEndian>(*item_count)?;
                 writer.write_u64::<LittleEndian>(*seqno)?;
             }
-            Item {
+            #[cfg(test)]
+            Self::Item {
                 keyspace_id,
                 key,
                 value,
@@ -156,7 +157,7 @@ impl Entry {
             } => {
                 serialize_marker_item(writer, *keyspace_id, key, value, *value_type, *compression)?;
             }
-            End(val) => {
+            Self::End(val) => {
                 writer.write_u8(Tag::End.into())?;
                 writer.write_u64::<LittleEndian>(*val)?;
 
@@ -165,7 +166,7 @@ impl Entry {
                 // (only partially written, with the rest being padding zeroes)
                 writer.write_all(MAGIC_BYTES)?;
             }
-            Clear { keyspace_id } => {
+            Self::Clear { keyspace_id } => {
                 writer.write_u8(Tag::Clear.into())?;
                 writer.write_u64::<LittleEndian>(*keyspace_id)?;
             }
@@ -176,14 +177,107 @@ impl Entry {
     #[cfg(test)]
     pub(crate) fn decode_from<R: Read>(reader: &mut R) -> Result<Self, crate::Error> {
         let tag = reader.read_u8()?.try_into()?;
-        Self::decode_body(tag, reader, u64::MAX)
+
+        Ok(match RawEntry::decode_body(tag, reader, u64::MAX)? {
+            RawEntry::Start { item_count, seqno } => Self::Start { item_count, seqno },
+            RawEntry::Item(item) => {
+                let compression = item.compression()?;
+                let (keyspace_id, key, value, value_type) = item.decode()?;
+                Self::Item {
+                    keyspace_id,
+                    key,
+                    value,
+                    value_type,
+                    compression,
+                }
+            }
+            RawEntry::End => Self::End(reader.read_u64::<LittleEndian>()?),
+            RawEntry::Clear { keyspace_id } => Self::Clear { keyspace_id },
+        })
+    }
+}
+
+/// An entry as it was read, before the checksum of its batch is checked
+pub enum RawEntry {
+    Start {
+        item_count: u32,
+        seqno: SeqNo,
+    },
+    Item(RawItem),
+    /// Only its tag was read
+    End,
+    Clear {
+        keyspace_id: InternalKeyspaceId,
+    },
+}
+
+/// An item as it is on disk
+///
+/// Any of it can be damaged until the checksum of its batch is checked, so nothing is made of it
+/// before that. After that, what cannot be decoded was written like that.
+pub struct RawItem {
+    value_type: u8,
+    compression: u8,
+    pub keyspace_id: InternalKeyspaceId,
+    pub key: UserKey,
+    value_len: u32,
+    pub on_disk_value: Slice,
+}
+
+impl RawItem {
+    fn compression(&self) -> crate::Result<CompressionType> {
+        CompressionType::decode_from(&mut [self.compression].as_slice()).map_err(Into::into)
     }
 
-    /// Decodes the entry that follows `tag`.
+    /// Returns the keyspace ID, the key, the decompressed value and the value type.
     ///
-    /// `remaining` is how many bytes the journal holds after the tag. The lengths in an
-    /// item are not verified before its batch's checksum is, so one that runs past the end
-    /// of the journal is refused before anything is allocated for it.
+    /// Only for items of a batch that matches its checksum.
+    pub fn decode(self) -> crate::Result<(InternalKeyspaceId, UserKey, UserValue, ValueType)> {
+        let value_type = self
+            .value_type
+            .try_into()
+            .map_err(|()| lsm_tree::Error::InvalidTag(("ValueType", self.value_type)))?;
+
+        let value = match self.compression()? {
+            CompressionType::None if self.on_disk_value.len() == self.value_len as usize => {
+                self.on_disk_value
+            }
+            CompressionType::None => {
+                log::error!("Uncompressed value has two different lengths");
+                return Err(crate::Error::JournalRecovery(
+                    crate::JournalRecoveryError::InvalidEntry,
+                ));
+            }
+
+            #[cfg(feature = "lz4")]
+            CompressionType::Lz4 => {
+                #[warn(unsafe_code)]
+                let mut value = unsafe { Slice::builder_unzeroed(self.value_len as usize) };
+
+                let size =
+                    lz4_flex::decompress_into(&self.on_disk_value, &mut value).map_err(|e| {
+                        log::error!("LZ4 decompression failed: {e}");
+                        crate::Error::Decompress(CompressionType::Lz4)
+                    })?;
+
+                if size != value.len() {
+                    log::error!("Decompressed size does not match expected value size");
+                    return Err(crate::Error::Decompress(CompressionType::Lz4));
+                }
+
+                Slice::from(value.freeze())
+            }
+        };
+
+        Ok((self.keyspace_id, self.key, value, value_type))
+    }
+}
+
+impl RawEntry {
+    /// Reads the entry that follows `tag`.
+    ///
+    /// `remaining` is how many bytes the journal holds after the tag. An item that runs past the
+    /// end of the journal is refused before anything is allocated for it.
     pub(crate) fn decode_body<R: Read>(
         tag: Tag,
         reader: &mut R,
@@ -197,11 +291,7 @@ impl Entry {
             }
             Tag::Item => {
                 let value_type = reader.read_u8()?;
-                let value_type = value_type
-                    .try_into()
-                    .map_err(|()| lsm_tree::Error::InvalidTag(("ValueType", value_type)))?;
-
-                let compression = CompressionType::decode_from(reader)?;
+                let compression = reader.read_u8()?;
 
                 // Read keyspace ID
                 let keyspace_id = reader.read_u64::<LittleEndian>()?;
@@ -220,68 +310,18 @@ impl Entry {
                 }
 
                 let key = Slice::from_reader(reader, usize::from(key_len))?;
+                let on_disk_value = Slice::from_reader(reader, on_disk_value_len as usize)?;
 
-                let value = match compression {
-                    CompressionType::None => {
-                        if value_len != on_disk_value_len {
-                            log::error!("Uncompressed value has two different lengths");
-                            return Err(crate::Error::JournalRecovery(
-                                crate::JournalRecoveryError::InvalidEntry,
-                            ));
-                        }
-                        Slice::from_reader(reader, on_disk_value_len as usize)?
-                    }
-
-                    #[cfg(feature = "lz4")]
-                    CompressionType::Lz4 => {
-                        let compressed_value =
-                            Slice::from_reader(reader, on_disk_value_len as usize)?;
-
-                        // LZ4 cannot expand a block more than 255 times
-                        if u64::from(value_len) > u64::from(on_disk_value_len) * 255 {
-                            log::error!("Decompressed size is impossible for its compressed size");
-                            return Err(crate::Error::Decompress(CompressionType::Lz4));
-                        }
-
-                        #[warn(unsafe_code)]
-                        let mut value = unsafe { Slice::builder_unzeroed(value_len as usize) };
-
-                        let size = lz4_flex::decompress_into(&compressed_value, &mut value)
-                            .map_err(|e| {
-                                log::error!("LZ4 decompression failed: {e}");
-                                crate::Error::Decompress(CompressionType::Lz4)
-                            })?;
-
-                        if size != value.len() {
-                            log::error!("Decompressed size does not match expected value size");
-                            return Err(crate::Error::Decompress(CompressionType::Lz4));
-                        }
-
-                        Slice::from(value.freeze())
-                    }
-                };
-
-                Ok(Self::Item {
-                    keyspace_id,
-                    key,
-                    value,
+                Ok(Self::Item(RawItem {
                     value_type,
                     compression,
-                })
+                    keyspace_id,
+                    key,
+                    value_len,
+                    on_disk_value,
+                }))
             }
-            Tag::End => {
-                let checksum = reader.read_u64::<LittleEndian>()?;
-
-                // Check trailer
-                let mut magic = [0u8; MAGIC_BYTES.len()];
-                reader.read_exact(&mut magic)?;
-
-                if magic != MAGIC_BYTES {
-                    return Err(crate::Error::InvalidTrailer);
-                }
-
-                Ok(Self::End(checksum))
-            }
+            Tag::End => Ok(Self::End),
             Tag::Clear => {
                 let keyspace_id = reader.read_u64::<LittleEndian>()?;
                 Ok(Self::Clear { keyspace_id })

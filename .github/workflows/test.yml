@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - uncannydb-release-blockers
   pull_request:
     branches:
       - "**"
@@ -103,6 +104,8 @@ jobs:
       - name: Run doc tests
         run: cargo test --doc
   codecov:
+    # This uploads to another service
+    if: github.ref_name != 'uncannydb-release-blockers'
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:

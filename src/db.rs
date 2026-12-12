@@ -775,7 +775,9 @@ impl Database {
                             continue;
                         };
 
-                        keyspace.clear_tree().ok();
+                        keyspace.clear_tree().inspect_err(|e| {
+                            log::error!("Keyspace clear failed during recovery: {e}");
+                        })?;
 
                         persisted_seqnos.remove(keyspace_id);
                     }

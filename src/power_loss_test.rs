@@ -179,3 +179,44 @@ fn ingestion_does_not_outrun_the_journal() -> crate::Result<()> {
     );
     Ok(())
 }
+
+/// If a clear fails when it is replayed, the database does not open with the cleared data.
+#[test]
+fn failed_clear_in_recovery_is_reported() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path;
+
+    {
+        let db = Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .open()?;
+        let keyspace = db.keyspace("a", KeyspaceCreateOptions::default)?;
+        path = keyspace.path().to_path_buf();
+        keyspace.insert("key", "value")?;
+        keyspace.clear()?;
+    }
+
+    // The replayed clear makes the next version of the tree. A folder is in the place of its file.
+    let newest = std::fs::read_dir(&path)?
+        .filter_map(|dirent| {
+            let name = dirent.expect("should list folder").file_name();
+            name.to_str()?.strip_prefix('v')?.parse::<u64>().ok()
+        })
+        .max()
+        .expect("should have a version");
+    let next = path.join(format!("v{}", newest + 1));
+    std::fs::create_dir(&next)?;
+
+    for _ in 0..2 {
+        assert!(Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .open()
+            .is_err());
+    }
+
+    std::fs::remove_dir(&next)?;
+    let db = Database::builder(&folder).open()?;
+    let keyspace = db.keyspace("a", KeyspaceCreateOptions::default)?;
+    assert!(keyspace.is_empty()?);
+    Ok(())
+}

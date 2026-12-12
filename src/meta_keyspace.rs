@@ -76,6 +76,11 @@ impl MetaKeyspace {
         self.inner.len(SeqNo::MAX, None).map_err(Into::into)
     }
 
+    #[cfg(test)]
+    pub(crate) fn highest_seqno(&self) -> Option<SeqNo> {
+        self.inner.get_highest_seqno()
+    }
+
     pub(crate) fn get_kv_for_config(
         &self,
         keyspace_id: InternalKeyspaceId,

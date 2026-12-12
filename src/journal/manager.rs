@@ -3,7 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::writer::Writer;
-use crate::Keyspace;
+use crate::{keyspace::InternalKeyspaceId, Keyspace};
 use lsm_tree::{AbstractTree, SeqNo};
 use std::{path::PathBuf, sync::MutexGuard};
 
@@ -109,6 +109,16 @@ impl JournalManager {
         }
 
         items
+    }
+
+    /// Keeps none of the sealed journals for a keyspace that was cleared after them.
+    ///
+    /// The clear must have reached the disk.
+    pub(crate) fn forget_keyspace(&mut self, keyspace_id: InternalKeyspaceId) {
+        for item in &mut self.items {
+            item.watermarks
+                .retain(|watermark| watermark.keyspace.id != keyspace_id);
+        }
     }
 
     /// Performs maintenance, maybe deleting some old journals

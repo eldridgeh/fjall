@@ -60,13 +60,25 @@ impl SealedMemtables {
         Ok(())
     }
 
-    /// Removes all memtables from the tree, unless the active one is empty. Used in recovery.
-    pub fn clear_memtables(&self, tree: &AnyTree) {
+    /// Removes all memtables from the tree, but keeps its tables. Used in recovery.
+    pub fn clear_memtables(&self, tree: &AnyTree) -> crate::Result<()> {
         let mut sealed = self.lock();
-        if !tree.active_memtable().is_empty() {
-            tree.clear_active_memtable();
-            sealed.clear();
+        Self::check(tree, sealed.len())?;
+
+        // Removes the sealed ones too, but nothing if the active one is empty
+        tree.clear_active_memtable();
+
+        if tree.sealed_memtable_count() > 0 {
+            let ids = sealed
+                .iter()
+                .map(|memtable| memtable.id())
+                .collect::<Vec<_>>();
+            tree.register_tables(&[], None, None, &ids, 0)?;
         }
+
+        Self::check(tree, 0)?;
+        sealed.clear();
+        Ok(())
     }
 
     /// Returns those of `memtables` that are still sealed: others were flushed or cleared.

@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use test_log::test;
 
 /// Without workers, so that nothing else is flushed
-fn open(path: &Path) -> crate::Result<(Database, Keyspace)> {
+pub fn open(path: &Path) -> crate::Result<(Database, Keyspace)> {
     let db = Database::builder(path).worker_threads_unchecked(0).open()?;
     let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
     Ok((db, keyspace))
 }
 
-fn flush(db: &Database, keyspace: &Keyspace) -> crate::Result<()> {
+pub fn flush(db: &Database, keyspace: &Keyspace) -> crate::Result<()> {
     let synced = sync_for_flush(&db.supervisor, keyspace)?;
     run_flush(
         keyspace,

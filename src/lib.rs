@@ -123,6 +123,10 @@ mod power_loss_test;
 
 mod readable;
 mod recovery;
+
+#[cfg(test)]
+mod seqno_test;
+
 mod snapshot;
 mod snapshot_nonce;
 mod snapshot_tracker;

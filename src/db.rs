@@ -9,12 +9,14 @@ use crate::{
     db_config::Config,
     file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
     flush::manager::FlushManager,
-    journal::{manager::JournalManager, writer::PersistMode, Journal},
+    journal::{batch_reader::JournalState, manager::JournalManager, writer::PersistMode, Journal},
     keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
     poison::{PoisonDart, PoisonSignal},
-    recovery::{recover_keyspaces, recover_sealed_memtables, sync_tree_folder},
+    recovery::{
+        recover_keyspaces, recover_sealed_memtables, replay_clear, restore_seqno, sync_tree_folder,
+    },
     snapshot::Snapshot,
     snapshot_tracker::SnapshotTracker,
     stats::Stats,
@@ -750,8 +752,11 @@ impl Database {
 
                 let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
 
-                for batch in reader.by_ref() {
+                let path = db.supervisor.journal.path()?;
+
+                for (batch_idx, batch) in reader.by_ref().enumerate() {
                     let batch = batch?;
+                    restore_seqno(&db, &batch);
 
                     for item in batch.items {
                         highest_encountered_keyspace_id =
@@ -803,9 +808,20 @@ impl Database {
                             continue;
                         };
 
-                        if keyspace.replay_clear(batch.seqno)? {
-                            persisted_seqnos.remove(keyspace_id);
-                        }
+                        #[expect(clippy::expect_used)]
+                        replay_clear(
+                            keyspace,
+                            &mut db
+                                .supervisor
+                                .journal_manager
+                                .write()
+                                .expect("lock is poisoned"),
+                            &[(&path, JournalState::Active)],
+                            batch_idx + 1,
+                            batch.seqno,
+                        )?;
+
+                        persisted_seqnos.remove(keyspace_id);
                     }
                 }
 
@@ -822,16 +838,6 @@ impl Database {
 
                     // IMPORTANT: Add active memtable size to current write buffer size
                     db.supervisor.write_buffer_size.allocate(size);
-
-                    // Recover seqno
-                    let maybe_next_seqno = keyspace
-                        .tree
-                        .get_highest_seqno()
-                        .map(|x| x + 1)
-                        .unwrap_or_default();
-
-                    db.supervisor.seqno.fetch_max(maybe_next_seqno);
-                    log::debug!("Database seqno is now {}", db.supervisor.seqno.get());
                 }
 
                 db.keyspace_id_counter
@@ -842,6 +848,18 @@ impl Database {
                     db.keyspace_id_counter.get(),
                 );
             }
+
+            // What was flushed may be newer than all that is left in the journals
+            for keyspace in keyspaces.values() {
+                let maybe_next_seqno = keyspace
+                    .tree
+                    .get_highest_seqno()
+                    .map(|x| x + 1)
+                    .unwrap_or_default();
+
+                db.supervisor.seqno.fetch_max(maybe_next_seqno);
+            }
+            log::debug!("Database seqno is now {}", db.supervisor.seqno.get());
         }
 
         db.supervisor

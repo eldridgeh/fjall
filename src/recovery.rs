@@ -5,8 +5,8 @@
 use crate::{
     file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
     journal::{
-        batch_reader::{JournalBatchReader, JournalState},
-        manager::EvictionWatermark,
+        batch_reader::{Batch, JournalBatchReader, JournalState},
+        manager::{EvictionWatermark, JournalManager},
         reader::JournalReader,
     },
     keyspace::{
@@ -15,7 +15,7 @@ use crate::{
     meta_keyspace::MetaKeyspace,
     Database, HashMap, Keyspace,
 };
-use lsm_tree::AbstractTree;
+use lsm_tree::{AbstractTree, SeqNo};
 use std::path::{Path, PathBuf};
 
 /// Syncs the folder of a tree before the tree is opened.
@@ -135,6 +135,62 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
     Ok(())
 }
 
+/// Makes sure that no seqno is given out again that a batch in a journal has.
+///
+/// The trees do not tell how far the seqnos got: a clear leaves nothing in them, and removes what
+/// was written before it. What is written from now on must not look older than that.
+pub fn restore_seqno(db: &Database, batch: &Batch) {
+    db.supervisor.seqno.fetch_max(batch.seqno + 1);
+}
+
+/// Whether the database was opened again after a batch was written.
+///
+/// `journals` are the journal with that batch and all later ones, and `read` is the number of
+/// batches in the first one, up to and including that batch.
+///
+/// Seqnos are given out under the journal lock, so they go up from batch to batch as long as the
+/// database is open. But earlier versions did not restore the seqno of a clear, so with those they
+/// could go back when the database was opened again.
+fn was_reopened_after(
+    journals: &[(&Path, JournalState)],
+    mut read: usize,
+    seqno: SeqNo,
+) -> crate::Result<bool> {
+    for (path, state) in journals {
+        let reader = JournalBatchReader::new(JournalReader::new(path)?, *state);
+
+        for (idx, batch) in reader.enumerate() {
+            let batch = batch?;
+
+            if idx >= read && batch.seqno <= seqno {
+                return Ok(true);
+            }
+        }
+
+        read = 0;
+    }
+
+    Ok(false)
+}
+
+/// Replays the clear of a keyspace, which is the last batch that was read, see
+/// [`was_reopened_after`].
+pub fn replay_clear(
+    keyspace: &Keyspace,
+    journal_manager: &mut JournalManager,
+    journals: &[(&Path, JournalState)],
+    read: usize,
+    seqno: SeqNo,
+) -> crate::Result<()> {
+    keyspace.replay_clear(seqno, || was_reopened_after(journals, read, seqno))?;
+
+    // The journals until here are no longer needed for this keyspace. Nothing that is flushed from
+    // now on would tell that: it can have a lower seqno than what was cleared.
+    journal_manager.forget_keyspace(keyspace.id());
+
+    Ok(())
+}
+
 #[expect(clippy::too_many_lines)]
 pub fn recover_sealed_memtables(
     db: &Database,
@@ -154,7 +210,14 @@ pub fn recover_sealed_memtables(
 
     let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
 
-    for journal_path in sealed_journal_paths {
+    let active_journal_path = db.supervisor.journal.path()?;
+    let journals = sealed_journal_paths
+        .iter()
+        .map(|path| (path.as_path(), JournalState::Sealed))
+        .chain([(active_journal_path.as_path(), JournalState::Active)])
+        .collect::<Vec<_>>();
+
+    for (journal_idx, journal_path) in sealed_journal_paths.iter().enumerate() {
         log::debug!("Recovering sealed journal: {}", journal_path.display());
 
         let journal_size = journal_path.metadata()?.len();
@@ -166,8 +229,9 @@ pub fn recover_sealed_memtables(
 
         let mut watermarks: HashMap<_, EvictionWatermark> = HashMap::default();
 
-        for batch in reader {
+        for (batch_idx, batch) in reader.enumerate() {
             let batch = batch?;
+            restore_seqno(db, &batch);
 
             for item in batch.items {
                 highest_encountered_keyspace_id =
@@ -228,19 +292,16 @@ pub fn recover_sealed_memtables(
                     continue;
                 };
 
-                watermarks
-                    .entry(*keyspace_id)
-                    .and_modify(|prev| {
-                        prev.lsn = prev.lsn.max(batch.seqno);
-                    })
-                    .or_insert_with(|| EvictionWatermark {
-                        keyspace: handle.clone(),
-                        lsn: batch.seqno,
-                    });
+                replay_clear(
+                    handle,
+                    &mut journal_manager_lock,
+                    journals.get(journal_idx..).unwrap_or_default(),
+                    batch_idx + 1,
+                    batch.seqno,
+                )?;
 
-                if handle.replay_clear(batch.seqno)? {
-                    persisted_seqnos.remove(keyspace_id);
-                }
+                watermarks.remove(keyspace_id);
+                persisted_seqnos.remove(keyspace_id);
             }
         }
 
@@ -248,36 +309,17 @@ pub fn recover_sealed_memtables(
         let mut recovered_count = 0;
 
         for wm in watermarks.values() {
-            let tree = &wm.keyspace.tree;
-
-            let keyspace_lsn = tree.get_highest_persisted_seqno();
-
-            // IMPORTANT: Apply the sealed memtable only if it contains data newer than the
-            // keyspace's persisted LSN.
-            let should_skip_sealed_memtable =
-                keyspace_lsn.is_some_and(|keyspace_lsn| keyspace_lsn >= wm.lsn);
-
-            if should_skip_sealed_memtable {
-                log::trace!(
-                    "Keyspace {:?} has higher seqno ({keyspace_lsn:?}), skipping",
-                    wm.keyspace.name,
-                );
-
-                wm.keyspace.sealed_memtables.clear_memtables(tree);
-            } else if let Some(sealed_memtable) = wm.keyspace.seal_memtable() {
+            // NOTE: The memtable is empty if all of it was flushed already
+            if let Some(sealed_memtable) = wm.keyspace.seal_memtable() {
                 log::trace!("Sealed active memtable of keyspace {:?}", wm.keyspace.name);
 
-                assert_eq!(
+                // NOTE: Not checked in production, where it would stop the database from being
+                // opened: if the watermark is too high, the journal is only kept for longer
+                debug_assert_eq!(
                     Some(wm.lsn),
                     sealed_memtable.get_highest_seqno(),
                     "memtable lsn does not match what was recovered - this is a bug",
                 );
-
-                // Maybe the memtable has a higher seqno, so try to set to maximum
-                let maybe_next_seqno = tree.get_highest_seqno().map(|x| x + 1).unwrap_or_default();
-                db.supervisor.seqno.fetch_max(maybe_next_seqno);
-
-                log::debug!("Database seqno is now {}", db.supervisor.seqno.get());
 
                 // IMPORTANT: Add sealed memtable size to current write buffer size
                 db.supervisor

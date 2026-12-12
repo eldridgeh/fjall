@@ -182,6 +182,53 @@ fn write_without_guards(lens: &[usize]) -> Image {
     image
 }
 
+/// Which cases of a test are in one of its parts
+struct Part {
+    part: usize,
+    case: usize,
+}
+
+impl Part {
+    const COUNT: usize = 4;
+
+    /// Whether the next case is in this part.
+    fn has_next(&mut self) -> bool {
+        self.case += 1;
+        self.case % Self::COUNT == self.part
+    }
+}
+
+/// Makes several tests of one, each with a part of its cases.
+///
+/// Every case syncs a few files, so all of them together would take longer than one test may.
+macro_rules! in_parts {
+    ($name:ident, $check:ident) => {
+        mod $name {
+            use super::{$check, Part};
+
+            #[test_log::test]
+            fn part_0() -> crate::Result<()> {
+                $check(Part { part: 0, case: 0 })
+            }
+
+            #[test_log::test]
+            fn part_1() -> crate::Result<()> {
+                $check(Part { part: 1, case: 0 })
+            }
+
+            #[test_log::test]
+            fn part_2() -> crate::Result<()> {
+                $check(Part { part: 2, case: 0 })
+            }
+
+            #[test_log::test]
+            fn part_3() -> crate::Result<()> {
+                $check(Part { part: 3, case: 0 })
+            }
+        }
+    };
+}
+
 struct Recovered {
     seqnos: Vec<u64>,
     error: Option<Error>,
@@ -313,19 +360,6 @@ fn sectors(range: Range<usize>) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Values without a structure, or with the end of a batch in them.
-const SIMPLE: &[&str] = &["noise", "zeros", "end markers"];
-
-/// Values with the beginning of batches in them.
-const BATCHES: &[&str] = &["batches", "guarded batches", "starts"];
-
-fn values_of(names: &[&str], len: usize) -> crate::Result<Vec<(&'static str, Vec<u8>)>> {
-    let mut values = hostile_values(len)?;
-    values.retain(|(name, _)| names.contains(name));
-    assert_eq!(names.len(), values.len());
-    Ok(values)
-}
-
 /// Values that look like parts of a journal.
 fn hostile_values(len: usize) -> crate::Result<Vec<(&'static str, Vec<u8>)>> {
     let repeat = |bytes: &[u8]| {
@@ -389,23 +423,18 @@ fn empty_journal() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(cut_off_batch, check_cut_off_batch);
+
 /// A process can stop after any byte, and so can a file that grows.
-#[test]
-fn cut_off_batch() -> crate::Result<()> {
-    cut_off_batches_with(SIMPLE)
-}
-
-#[test]
-fn cut_off_batch_with_batches_in_it() -> crate::Result<()> {
-    cut_off_batches_with(BATCHES)
-}
-
-fn cut_off_batches_with(names: &[&str]) -> crate::Result<()> {
-    for (name, value) in values_of(names, 100)? {
+fn check_cut_off_batch(mut part: Part) -> crate::Result<()> {
+    for (name, value) in hostile_values(100)? {
         let image = write(&[noise(10), noise(600), value], PersistMode::Buffer)?;
         let last = image.batches[2].clone();
 
         for end in last {
+            if !part.has_next() {
+                continue;
+            }
             let what = format!("{name}, cut off at {end}");
             let mut bytes = image.bytes[..end].to_vec();
             assert_eq!(2, assert_opens(&bytes, &what)?);
@@ -416,20 +445,65 @@ fn cut_off_batches_with(names: &[&str]) -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(power_loss, check_power_loss);
+
 /// Whatever a power loss keeps of the sectors written since the last sync, and whatever the
 /// values are, the journal opens with everything up to that sync.
-#[test]
-fn power_loss() -> crate::Result<()> {
-    power_loss_with(SIMPLE)
+fn check_power_loss(mut part: Part) -> crate::Result<()> {
+    for (name, written, sectors) in synced_and_unsynced()? {
+        for missing in 0_u32..(1 << sectors.len()) {
+            if !part.has_next() {
+                continue;
+            }
+            let mut bytes = written.clone();
+            for (i, sector) in sectors.iter().enumerate() {
+                if missing & (1 << i) != 0 {
+                    bytes[sector.clone()].fill(0);
+                }
+            }
+
+            let count = assert_opens(&bytes, &format!("{name}, missing={missing:b}"))?;
+            assert!(count >= 1);
+            assert!(missing != 0 || count == 6);
+        }
+    }
+    Ok(())
 }
 
-#[test]
-fn power_loss_with_batches_in_values() -> crate::Result<()> {
-    power_loss_with(BATCHES)
+in_parts!(
+    power_loss_with_partial_sectors,
+    check_power_loss_with_partial_sectors
+);
+
+/// A sector can also be written while only a part of it is filled, and then not again.
+fn check_power_loss_with_partial_sectors(mut part: Part) -> crate::Result<()> {
+    for (name, written, sectors) in synced_and_unsynced()? {
+        let mut random = Random(0xdead_beef_cafe);
+        for round in 0..200 {
+            let mut bytes = written.clone();
+            for sector in &sectors {
+                if random.below(2) == 0 {
+                    let from = sector.start + random.below(sector.len());
+                    bytes[from..sector.end].fill(0);
+                }
+            }
+            if !part.has_next() {
+                continue;
+            }
+            let count = assert_opens(&bytes, &format!("{name}, partial sectors {round}"))?;
+            assert!(count >= 1);
+        }
+    }
+    Ok(())
 }
 
-fn power_loss_with(names: &[&str]) -> crate::Result<()> {
-    for (name, value) in values_of(names, 900)? {
+/// For each value, a journal with one synced batch and five that were only written, and the
+/// sectors that those five are in.
+#[expect(clippy::type_complexity)]
+fn synced_and_unsynced() -> crate::Result<Vec<(&'static str, Vec<u8>, Vec<Range<usize>>)>> {
+    let mut journals = vec![];
+
+    for (name, value) in hostile_values(900)? {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("0.jnl");
         let mut writer = Writer::create_new(&path)?;
@@ -450,35 +524,9 @@ fn power_loss_with(names: &[&str]) -> crate::Result<()> {
 
         let sectors = sectors(synced..end);
         assert!((4..=8).contains(&sectors.len()));
-
-        for missing in 0_u32..(1 << sectors.len()) {
-            let mut bytes = written.clone();
-            for (i, sector) in sectors.iter().enumerate() {
-                if missing & (1 << i) != 0 {
-                    bytes[sector.clone()].fill(0);
-                }
-            }
-
-            let count = assert_opens(&bytes, &format!("{name}, missing={missing:b}"))?;
-            assert!(count >= 1);
-            assert!(missing != 0 || count == 6);
-        }
-
-        // A sector can also be written while only a part of it is filled, and then not again
-        let mut random = Random(0xdead_beef_cafe);
-        for round in 0..100 {
-            let mut bytes = written.clone();
-            for sector in &sectors {
-                if random.below(2) == 0 {
-                    let from = sector.start + random.below(sector.len());
-                    bytes[from..sector.end].fill(0);
-                }
-            }
-            let count = assert_opens(&bytes, &format!("{name}, partial sectors {round}"))?;
-            assert!(count >= 1);
-        }
+        journals.push((name, written, sectors));
     }
-    Ok(())
+    Ok(journals)
 }
 
 /// What was synced is followed by a mark, so it is never taken for an unfinished write.
@@ -503,13 +551,20 @@ fn missing_sectors_of_synced_batches() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(
+    flipped_bits_of_synced_batches,
+    check_flipped_bits_of_synced_batches
+);
+
 /// One flipped bit in what was synced is always found.
-#[test]
-fn flipped_bits_of_synced_batches() -> crate::Result<()> {
-    let image = write_noise(&[5, 20], PersistMode::SyncAll)?;
+fn check_flipped_bits_of_synced_batches(mut part: Part) -> crate::Result<()> {
+    let image = write_noise(&[5, 20, 5], PersistMode::SyncAll)?;
     let last_mark = image.bytes.len() - MARK_BYTES;
 
     for (at, bit) in image.bits() {
+        if !part.has_next() {
+            continue;
+        }
         let what = format!("bit {bit} of byte {at}");
         let mut bytes = image.with_zeros();
         bytes[at] ^= 1 << bit;
@@ -518,7 +573,7 @@ fn flipped_bits_of_synced_batches() -> crate::Result<()> {
             assert_refused(&bytes, JournalState::Active, ANY, &what)?;
         } else {
             // The mark holds no data
-            assert_eq!(2, assert_opens(&bytes, &what)?);
+            assert_eq!(3, assert_opens(&bytes, &what)?);
         }
     }
     Ok(())
@@ -553,12 +608,19 @@ fn damaged_length_before_unfinished_mark() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(
+    flipped_bits_of_unsynced_batches,
+    check_flipped_bits_of_unsynced_batches
+);
+
 /// Without a sync, the journal ends at the damaged batch.
-#[test]
-fn flipped_bits_of_unsynced_batches() -> crate::Result<()> {
-    let image = write_noise(&[5, 20], PersistMode::Buffer)?;
+fn check_flipped_bits_of_unsynced_batches(mut part: Part) -> crate::Result<()> {
+    let image = write_noise(&[5, 20, 5], PersistMode::Buffer)?;
 
     for (at, bit) in image.bits() {
+        if !part.has_next() {
+            continue;
+        }
         let what = format!("bit {bit} of byte {at}");
         let mut bytes = image.with_zeros();
         bytes[at] ^= 1 << bit;
@@ -662,19 +724,30 @@ fn damaged_compressed_value() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(journal_without_guards, check_journal_without_guards);
+
 /// Older releases leave no marks, so only what an unfinished write looks like is discarded.
-#[test]
-fn journal_without_guards() -> crate::Result<()> {
+fn check_journal_without_guards(mut part: Part) -> crate::Result<()> {
     let image = write_without_guards(&[10, 600, 2_000]);
     let last = image.batches[2].clone();
 
-    for end in last.clone().step_by(11) {
+    for end in last.step_by(7) {
+        if !part.has_next() {
+            continue;
+        }
         let mut bytes = image.with_zeros();
         bytes[end..].fill(0);
         assert_eq!(2, assert_opens(&bytes, &format!("cut off at {end}"))?);
     }
+    Ok(())
+}
 
-    let sectors = sectors(last.clone());
+#[test]
+fn power_loss_without_guards() -> crate::Result<()> {
+    let image = write_without_guards(&[10, 600, 2_000]);
+    let last = image.batches[2].clone();
+
+    let sectors = sectors(last);
     for missing in 1_u32..(1 << sectors.len()) {
         let mut bytes = image.with_zeros();
         for (i, sector) in sectors.iter().enumerate() {
@@ -688,11 +761,18 @@ fn journal_without_guards() -> crate::Result<()> {
     Ok(())
 }
 
-#[test]
-fn flipped_bits_without_guards() -> crate::Result<()> {
+in_parts!(
+    flipped_bits_without_guards,
+    check_flipped_bits_without_guards
+);
+
+fn check_flipped_bits_without_guards(mut part: Part) -> crate::Result<()> {
     let image = write_without_guards(&[10, 100, 300]);
 
     for (at, bit) in image.bits() {
+        if !part.has_next() {
+            continue;
+        }
         let batch = image
             .batches
             .iter()

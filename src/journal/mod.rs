@@ -16,6 +16,8 @@ pub mod writer;
 #[cfg(test)]
 mod discarded_test;
 #[cfg(test)]
+mod power_loss_test;
+#[cfg(test)]
 mod tail_test;
 #[cfg(test)]
 mod test;
@@ -128,7 +130,9 @@ impl Journal {
     }
 
     /// Goes on writing after what `reader` read, once it is finished.
-    pub fn resume(&self, reader: &JournalBatchReader) -> crate::Result<()> {
+    pub fn resume(&self, reader: &mut JournalBatchReader) -> crate::Result<()> {
+        reader.write_back()?;
+
         self.get_writer()?
             .resume(reader.key(), reader.ends_in_proof())
     }

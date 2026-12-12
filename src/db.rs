@@ -595,7 +595,6 @@ impl Database {
         log::debug!("journal recovery result: {journal_recovery:#?}");
 
         let active_journal = Arc::new(journal_recovery.active);
-        active_journal.get_writer()?.persist(PersistMode::SyncAll)?;
 
         let sealed_journals = journal_recovery.sealed;
 
@@ -782,7 +781,7 @@ impl Database {
                     }
                 }
 
-                db.supervisor.journal.resume(&reader)?;
+                db.supervisor.journal.resume(&mut reader)?;
 
                 for keyspace in keyspaces.values() {
                     let size = keyspace.tree.active_memtable().size();

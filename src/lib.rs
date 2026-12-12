@@ -117,6 +117,10 @@ mod snapshot_nonce;
 mod snapshot_tracker;
 mod stats;
 mod supervisor;
+
+#[cfg(test)]
+mod test_disk;
+
 mod tx;
 mod version;
 mod worker_pool;

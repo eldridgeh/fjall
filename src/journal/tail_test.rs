@@ -642,6 +642,7 @@ fn resume(path: &std::path::Path) -> crate::Result<(Writer, usize)> {
         count += 1;
     }
 
+    reader.write_back()?;
     let mut writer = Writer::from_file(path)?;
     writer.resume(reader.key(), reader.ends_in_proof())?;
     Ok((writer, count))

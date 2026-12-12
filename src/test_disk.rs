@@ -1,0 +1,149 @@
+// Copyright (c) 2024-present, fjall-rs
+// This source code is licensed under both the Apache 2.0 and MIT License
+// (found in the LICENSE-* files in the repository)
+
+//! What a power loss leaves of journals, for tests.
+//!
+//! Files in a test are never lost, so this keeps what would be on the disk beside them: what was
+//! written since the last sync, as sectors that may or may not have reached it, and the names that
+//! a folder had when it was last synced. After a sync that failed, Linux can keep the pages in its
+//! cache as if they were written, so the next sync succeeds without writing them.
+//!
+//! Only the thread that started it is recorded.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+const SECTOR: u64 = 512;
+
+#[derive(Default)]
+struct File {
+    /// What is certain to be on the disk
+    synced: Vec<u8>,
+
+    /// What was written since
+    pending: Vec<Range<u64>>,
+}
+
+#[derive(Default)]
+struct Disk {
+    files: BTreeMap<PathBuf, File>,
+    folders: BTreeMap<PathBuf, BTreeSet<OsString>>,
+}
+
+thread_local! {
+    static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
+}
+
+fn with(f: impl FnOnce(&mut Disk)) {
+    DISK.with_borrow_mut(|disk| {
+        if let Some(disk) = disk {
+            f(disk);
+        }
+    });
+}
+
+/// Starts to record, before any file exists.
+pub fn start() {
+    DISK.set(Some(Disk::default()));
+}
+
+pub fn wrote(path: &Path, range: Range<u64>) {
+    with(|disk| {
+        disk.files
+            .entry(path.into())
+            .or_default()
+            .pending
+            .push(range);
+    });
+}
+
+pub fn synced(path: &Path) {
+    with(|disk| {
+        let current = std::fs::read(path).expect("should read file");
+        let file = disk.files.entry(path.into()).or_default();
+        file.synced.resize(current.len(), 0);
+
+        for range in std::mem::take(&mut file.pending) {
+            copy(&current, &mut file.synced, range);
+        }
+    });
+}
+
+pub fn sync_failed(path: &Path) {
+    with(|disk| {
+        disk.files.entry(path.into()).or_default().pending.clear();
+    });
+}
+
+pub fn folder_synced(path: &Path) {
+    with(|disk| {
+        disk.folders.insert(path.into(), names(path));
+    });
+}
+
+fn names(folder: &Path) -> BTreeSet<OsString> {
+    std::fs::read_dir(folder)
+        .expect("should list folder")
+        .map(|dirent| dirent.expect("should list folder").file_name())
+        .collect()
+}
+
+#[expect(clippy::cast_possible_truncation)]
+fn copy(from: &[u8], to: &mut [u8], range: Range<u64>) {
+    let end = (range.end as usize).min(from.len()).min(to.len());
+    let start = (range.start as usize).min(end);
+    if let (Some(to), Some(from)) = (to.get_mut(start..end), from.get(start..end)) {
+        to.copy_from_slice(from);
+    }
+}
+
+/// Loses power: the journals in `folder` become what is on the disk.
+///
+/// `keep` decides for each sector that was written since the last sync, and each name that is new
+/// since then, whether it reached the disk. Nothing in memory may write to the files any more.
+pub fn lose_power(folder: &Path, mut keep: impl FnMut() -> bool) {
+    with(|disk| {
+        let durable = disk.folders.entry(folder.into()).or_default();
+
+        for name in names(folder) {
+            let path = folder.join(&name);
+            if path.extension().is_none_or(|extension| extension != "jnl") {
+                continue;
+            }
+
+            if !durable.contains(&name) && !keep() {
+                std::fs::remove_file(&path).expect("should remove file");
+                disk.files.remove(&path);
+                continue;
+            }
+            durable.insert(name);
+
+            let current = std::fs::read(&path).expect("should read file");
+            let file = disk.files.entry(path.clone()).or_default();
+
+            for range in std::mem::take(&mut file.pending) {
+                let mut start = range.start;
+                while start < range.end {
+                    let end = ((start / SECTOR + 1) * SECTOR).min(range.end);
+                    if keep() {
+                        #[expect(clippy::cast_possible_truncation)]
+                        let len = (end as usize).min(current.len());
+                        if file.synced.len() < len {
+                            file.synced.resize(len, 0);
+                        }
+                        copy(&current, &mut file.synced, start..end);
+                    }
+                    start = end;
+                }
+            }
+
+            std::fs::write(&path, &file.synced).expect("should write file");
+        }
+    });
+}

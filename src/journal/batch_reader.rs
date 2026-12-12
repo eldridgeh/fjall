@@ -80,6 +80,9 @@ pub struct JournalBatchReader {
     /// journal proves that, and it does not exist if the process stopped in between.
     ends_in_proof: bool,
 
+    /// Up to where the journal is proven to be synced, which is where a batch ends
+    proven: u64,
+
     is_finished: bool,
 }
 
@@ -92,6 +95,7 @@ impl JournalBatchReader {
             key: None,
             is_key_current: false,
             ends_in_proof: false,
+            proven: 0,
             is_finished: false,
         }
     }
@@ -104,6 +108,37 @@ impl JournalBatchReader {
     /// Whether the journal ends in a mark that proves that everything before it was synced.
     pub(crate) fn ends_in_proof(&self) -> bool {
         self.ends_in_proof
+    }
+
+    /// Makes certain that all batches that were read are on the disk.
+    ///
+    /// The process that wrote them may have stopped because a sync failed. The operating system can
+    /// then still have them in its cache, but take them for written, so a sync alone does nothing.
+    /// What no later batch or mark proves to be synced is written again, where it was, with the
+    /// same bytes. If that stops halfway, the disk has some sectors more than before, and nothing
+    /// says yet that they are synced, so the next recovery can handle the rest.
+    pub(crate) fn write_back(&mut self) -> crate::Result<()> {
+        let end = self.last_valid_pos;
+        self.reader.write_back(self.proven, end)?;
+
+        // The cache may have lost the bytes after they were read for the first time. Then they were
+        // read from the disk again to be written back, so they have to be checked again.
+        self.reader.rewind(self.proven)?;
+        while self.reader.pos() < end {
+            match self.read_batch() {
+                Ok(_) | Err(Stop::Mark) => {}
+                Err(Stop::Failed(e)) => return Err(e),
+                Err(Stop::NoBatch { reason, .. }) => {
+                    log::error!(
+                        "Journal {} could not be written back: {reason}",
+                        self.reader.path.display(),
+                    );
+                    return Err(crate::Error::JournalRecovery(reason));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn read_entry(&mut self, hasher: &mut Xxh3) -> Result<Entry, Stop> {
@@ -174,6 +209,9 @@ impl JournalBatchReader {
         self.is_key_current = guard.is_some();
         self.key = guard.map(|guard| guard.key).or(self.key);
 
+        if let Some(guard) = guard {
+            self.proven = self.proven.max(guard.synced);
+        }
         self.ends_in_proof = false;
 
         if let Some(guard) = guard.filter(|_| item_count == 1) {

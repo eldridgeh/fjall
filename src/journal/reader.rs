@@ -5,7 +5,7 @@
 use super::entry::{Entry, Tag};
 use std::{
     fs::{File, OpenOptions},
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use xxhash_rust::xxh3::Xxh3;
@@ -124,6 +124,45 @@ impl JournalReader {
         Ok(tail)
     }
 
+    /// Writes the bytes from `start` up to `end` again, as they are, and syncs the file.
+    ///
+    /// For bytes that may only be in the cache of the operating system, with nothing left that
+    /// would write them.
+    pub(crate) fn write_back(&mut self, start: u64, end: u64) -> std::io::Result<()> {
+        let file = self.reader.get_mut();
+        let mut chunk = vec![0; CHUNK_BYTES];
+        let mut pos = start;
+
+        while pos < end {
+            let len = usize::try_from(end - pos).map_or(CHUNK_BYTES, |len| len.min(CHUNK_BYTES));
+            let bytes = chunk.get_mut(..len).unwrap_or_default();
+
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(bytes)?;
+            file.seek(SeekFrom::Start(pos))?;
+            file.write_all(bytes)?;
+
+            #[cfg(test)]
+            crate::test_disk::wrote(&self.path, pos..pos + len as u64);
+
+            pos += len as u64;
+        }
+
+        file.sync_all()?;
+
+        #[cfg(test)]
+        crate::test_disk::synced(&self.path);
+
+        Ok(())
+    }
+
+    /// Goes back to `pos`, to read from there again.
+    pub(crate) fn rewind(&mut self, pos: u64) -> std::io::Result<()> {
+        self.reader.seek(SeekFrom::Start(pos))?;
+        self.pos = pos;
+        Ok(())
+    }
+
     /// Cuts the journal off at `pos`, so that the next batch is written there.
     pub(crate) fn truncate(&mut self, pos: u64) -> std::io::Result<()> {
         if self.len != pos {
@@ -131,6 +170,9 @@ impl JournalReader {
             self.reader.get_mut().set_len(pos)?;
             self.reader.get_mut().sync_all()?;
             self.len = pos;
+
+            #[cfg(test)]
+            crate::test_disk::synced(&self.path);
         }
         Ok(())
     }

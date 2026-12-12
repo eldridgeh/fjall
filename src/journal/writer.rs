@@ -118,6 +118,13 @@ impl Writer {
     }
 
     #[cfg(test)]
+    fn record_write(&self, len: usize) {
+        if let Some(position) = self.position {
+            crate::test_disk::wrote(&self.path, position..position + len as u64);
+        }
+    }
+
+    #[cfg(test)]
     fn fail_at(&mut self, at: Fault) -> std::io::Result<()> {
         if self.fault.take_if(|fault| *fault == at).is_some() {
             return Err(std::io::Error::other(format!("test fault: {at:?}")));
@@ -268,7 +275,7 @@ impl Writer {
         })
     }
 
-    /// Goes on with a journal that was read to its end, and synced.
+    /// Goes on with a journal that was read to its end, and is certain to be synced.
     ///
     /// `key` is the key of the journal, if one was found. Unless the journal ends in a mark that
     /// proves that all of it was synced, one is written: the batches before it were recovered, so
@@ -293,7 +300,7 @@ impl Writer {
     fn write_proof(&mut self) -> crate::Result<()> {
         self.write_sync_mark()
             .and_then(|()| Ok(self.flush()?))
-            .and_then(|()| Ok(self.file.get_ref().sync_all()?))
+            .and_then(|()| Ok(self.sync(PersistMode::SyncAll)?))
             .inspect_err(|e| {
                 self.is_broken = true;
                 log::error!(
@@ -320,31 +327,10 @@ impl Writer {
             self.flush()?;
         }
 
-        #[cfg(test)]
-        if mode != PersistMode::Buffer {
-            self.fail_at(Fault::Sync).inspect_err(|_| {
-                self.is_broken = true;
-            })?;
+        if mode == PersistMode::Buffer {
+            return Ok(());
         }
-
-        match mode {
-            PersistMode::SyncAll => self.file.get_mut().sync_all().inspect_err(|e| {
-                log::error!(
-                    "Failed to fsync journal file at {}: {e:?}",
-                    self.path.display(),
-                );
-            }),
-            PersistMode::SyncData => self.file.get_mut().sync_data().inspect_err(|e| {
-                log::error!(
-                    "Failed to fsyncdata journal file at {}: {e:?}",
-                    self.path.display(),
-                );
-            }),
-            PersistMode::Buffer => return Ok(()),
-        }
-        .inspect_err(|_| {
-            self.is_broken = true;
-        })?;
+        self.sync(mode)?;
 
         if let Some(position) = self.position {
             self.synced = position;
@@ -360,6 +346,36 @@ impl Writer {
                 );
             }
         }
+
+        Ok(())
+    }
+
+    /// Syncs the file, as far as the bytes in it are known to the operating system.
+    fn sync(&mut self, mode: PersistMode) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Err(e) = self.fail_at(Fault::Sync) {
+            crate::test_disk::sync_failed(&self.path);
+            self.is_broken = true;
+            return Err(e);
+        }
+
+        let file = self.file.get_ref();
+
+        if mode == PersistMode::SyncData {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        }
+        .inspect_err(|e| {
+            self.is_broken = true;
+            log::error!(
+                "Failed to sync journal file at {} with mode={mode:?}: {e:?}",
+                self.path.display(),
+            );
+        })?;
+
+        #[cfg(test)]
+        crate::test_disk::synced(&self.path);
 
         Ok(())
     }
@@ -385,6 +401,7 @@ impl Writer {
         #[cfg(test)]
         if self.fault == Some(Fault::Write) {
             self.file.write_all(self.buf.split_at(len / 2).0)?;
+            self.record_write(len / 2);
             self.is_broken = true;
             self.fail_at(Fault::Write)?;
         }
@@ -393,6 +410,9 @@ impl Writer {
             self.is_broken = true;
         })?;
         self.buf.clear();
+
+        #[cfg(test)]
+        self.record_write(len);
 
         if let Some(position) = &mut self.position {
             *position += len as u64;

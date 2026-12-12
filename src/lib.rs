@@ -136,6 +136,8 @@ mod supervisor;
 
 #[cfg(test)]
 mod test_disk;
+#[cfg(test)]
+mod test_parts;
 
 mod tx;
 mod version;

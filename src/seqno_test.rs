@@ -2,6 +2,7 @@
 
 use crate::{
     ingestion_test::{flush, open},
+    test_parts::{in_parts, Part},
     AbstractTree, Database, Keyspace,
 };
 use lsm_tree::SeqNo;
@@ -84,23 +85,21 @@ fn clear_is_counted() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(
+    opens_where_seqnos_went_back,
+    check_opens_where_seqnos_went_back,
+    8
+);
+
 /// An earlier version cleared the keyspace, was opened again, and wrote more with lower seqnos.
-#[test]
-fn opens_where_seqnos_went_back() -> crate::Result<()> {
-    open_where_seqnos_went_back(false)
-}
-
-/// What was ingested is in no journal.
-#[test]
-fn ingestion_stays_where_seqnos_went_back() -> crate::Result<()> {
-    open_where_seqnos_went_back(true)
-}
-
-fn open_where_seqnos_went_back(with_ingestion: bool) -> crate::Result<()> {
-    for case in 0..16_u8 {
+fn check_opens_where_seqnos_went_back(mut part: Part) -> crate::Result<()> {
+    for case in 0..32_u8 {
+        if !part.has_next() {
+            continue;
+        }
         let is_set = |bit: u8| case & (1 << bit) != 0;
         let (flush_rows, seal_before_clear, seal_after_clear) = (is_set(0), is_set(1), is_set(2));
-        let flush_after = is_set(3);
+        let (with_ingestion, flush_after) = (is_set(3), is_set(4));
         let what = format!(
             "rows flushed: {flush_rows}, sealed before clear: {seal_before_clear}, sealed after clear: {seal_after_clear}, ingestion: {with_ingestion}, flushed after: {flush_after}",
         );

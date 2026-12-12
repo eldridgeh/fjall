@@ -8,7 +8,9 @@ use super::{
 };
 use crate::{
     step::{Step, STOP_AT},
-    test_disk, Error,
+    test_disk,
+    test_parts::{in_parts, Part},
+    Error,
 };
 use lsm_tree::ValueType;
 use std::path::{Path, PathBuf};
@@ -103,9 +105,12 @@ fn cut_off_batch_is_not_kept() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(stopped_at_every_step, check_stopped_at_every_step, 4);
+
 /// Stopped at any step, and at the same step again and again, recovery gets to the same end.
-#[test]
-fn stopped_at_every_step() -> crate::Result<()> {
+fn check_stopped_at_every_step(mut part: Part) -> crate::Result<()> {
+    test_disk::start();
+
     for step in [
         Step::FolderCreated,
         Step::CopyWritten,
@@ -116,6 +121,9 @@ fn stopped_at_every_step() -> crate::Result<()> {
         Step::JournalTruncated,
     ] {
         for stops in 1..=3 {
+            if !part.has_next() {
+                continue;
+            }
             let folder = tempfile::tempdir()?;
             let what = format!("stopped {stops} times at {step:?}");
 

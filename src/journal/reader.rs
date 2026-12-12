@@ -3,6 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::entry::{RawEntry, Tag};
+use crate::file::sync_file;
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -148,7 +149,7 @@ impl JournalReader {
             pos += len as u64;
         }
 
-        file.sync_all()?;
+        sync_file(file, File::sync_all)?;
 
         #[cfg(test)]
         crate::test_disk::synced(&self.path);
@@ -168,7 +169,7 @@ impl JournalReader {
         if self.len != pos {
             log::debug!("Truncating journal {} to {pos}", self.path.display());
             self.reader.get_mut().set_len(pos)?;
-            self.reader.get_mut().sync_all()?;
+            sync_file(self.reader.get_ref(), File::sync_all)?;
             self.len = pos;
 
             #[cfg(test)]

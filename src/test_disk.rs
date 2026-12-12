@@ -9,7 +9,8 @@
 //! a folder had when it was last synced. After a sync that failed, Linux can keep the pages in its
 //! cache as if they were written, so the next sync succeeds without writing them.
 //!
-//! Only the thread that started it is recorded.
+//! Only the thread that started it is recorded. Its files are not really synced either: what that
+//! would do is what this keeps, and with thousands of cases most of the time would go into it.
 
 use std::{
     cell::RefCell,
@@ -55,6 +56,11 @@ fn with(f: impl FnOnce(&mut Disk)) {
 /// Starts to record, before any file exists.
 pub fn start() {
     DISK.set(Some(Disk::default()));
+}
+
+/// Whether this takes the place of the disk, on this thread.
+pub fn is_started() -> bool {
+    DISK.with_borrow(Option::is_some)
 }
 
 /// Starts to record with the files of a process that stopped. All of them are on the disk.

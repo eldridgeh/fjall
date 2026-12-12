@@ -9,6 +9,19 @@ use test_log::test;
 
 const LARGE: usize = 20_000;
 
+/// Copies a journal without most of the 64 MiB that it is preallocated with, which no test needs.
+fn copy_journal(from: &Path, to: &Path) -> std::io::Result<()> {
+    const ZEROS: [u8; 4_096] = [0; 4_096];
+
+    let mut journal = std::fs::read(from)?;
+    let used = journal
+        .chunks(ZEROS.len())
+        .rposition(|page| page != &ZEROS[..page.len()])
+        .map_or(0, |page| page + 1);
+    journal.truncate((used + 2) * ZEROS.len());
+    std::fs::write(to, journal)
+}
+
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for dirent in std::fs::read_dir(from)? {
@@ -19,6 +32,8 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         } else if dirent.file_name() == "lock" {
             // Cannot be read while it is locked on Windows
             std::fs::File::create(target)?;
+        } else if target.extension().is_some_and(|ext| ext == "jnl") {
+            copy_journal(&dirent.path(), &target)?;
         } else {
             std::fs::copy(dirent.path(), target)?;
         }
@@ -289,9 +304,29 @@ fn released_ignores_discarded_journal_tails() -> fjall::Result<()> {
     Ok(())
 }
 
-/// A damaged start marker is never replayed, see upstream issue 364.
+/// In four tests, because every bit needs a database to open.
 #[test]
-fn journal_start_marker_is_checked() -> fjall::Result<()> {
+fn journal_start_marker_is_checked_1() -> fjall::Result<()> {
+    check_start_markers(0)
+}
+
+#[test]
+fn journal_start_marker_is_checked_2() -> fjall::Result<()> {
+    check_start_markers(1)
+}
+
+#[test]
+fn journal_start_marker_is_checked_3() -> fjall::Result<()> {
+    check_start_markers(2)
+}
+
+#[test]
+fn journal_start_marker_is_checked_4() -> fjall::Result<()> {
+    check_start_markers(3)
+}
+
+/// A damaged start marker is never replayed, see upstream issue 364.
+fn check_start_markers(part: usize) -> fjall::Result<()> {
     const START_BYTES: usize = 13;
 
     let folder = tempfile::tempdir()?;
@@ -312,19 +347,21 @@ fn journal_start_marker_is_checked() -> fjall::Result<()> {
         }
     }
 
-    // Most of the preallocated zeros are left out, because the journal is copied many times
-    let mut journal = std::fs::read(&path)?;
-    let used = journal.iter().rposition(|x| *x != 0).map_or(0, |x| x + 1);
-    journal.truncate(used + 10_000);
-    std::fs::write(&path, &journal)?;
+    // It is refused every time, and stays as it is, so one copy is enough
+    let damaged = folder.path().join("damaged");
+    copy(&folder.path().join("db"), &damaged)?;
+    let path = damaged.join("0.jnl");
+    let journal = std::fs::read(&path)?;
+    let mut case = 0;
 
     for start in starts {
         for at in start..start + START_BYTES {
             for bit in 0..8 {
-                let damaged = folder.path().join("damaged");
-                copy(&folder.path().join("db"), &damaged)?;
+                case += 1;
+                if case % 4 != part {
+                    continue;
+                }
 
-                let path = damaged.join("0.jnl");
                 let mut journal = journal.clone();
                 journal[at] ^= 1 << bit;
                 std::fs::write(&path, &journal)?;
@@ -337,8 +374,6 @@ fn journal_start_marker_is_checked() -> fjall::Result<()> {
                     "bit {bit} of byte {at}",
                 );
                 assert!(journal == std::fs::read(&path)?);
-
-                std::fs::remove_dir_all(damaged)?;
             }
         }
     }

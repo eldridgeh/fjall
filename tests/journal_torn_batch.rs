@@ -17,6 +17,19 @@ fn noise(len: usize) -> Vec<u8> {
     .collect()
 }
 
+/// Copies a journal without most of the 64 MiB that it is preallocated with, which no test needs.
+fn copy_journal(from: &Path, to: &Path) -> std::io::Result<()> {
+    const ZEROS: [u8; 4_096] = [0; 4_096];
+
+    let mut journal = std::fs::read(from)?;
+    let used = journal
+        .chunks(ZEROS.len())
+        .rposition(|page| page != &ZEROS[..page.len()])
+        .map_or(0, |page| page + 1);
+    journal.truncate((used + 2) * ZEROS.len());
+    std::fs::write(to, journal)
+}
+
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for dirent in std::fs::read_dir(from)? {
@@ -27,6 +40,8 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         } else if dirent.file_name() == "lock" {
             // Cannot be read while it is locked on Windows
             std::fs::File::create(target)?;
+        } else if target.extension().is_some_and(|ext| ext == "jnl") {
+            copy_journal(&dirent.path(), &target)?;
         } else {
             std::fs::copy(dirent.path(), target)?;
         }

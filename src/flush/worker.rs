@@ -152,13 +152,21 @@ impl<I: Iterator<Item = lsm_tree::Result<InternalValue>>> Iterator for LiveVersi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_parts::{in_parts, Part};
     use lsm_tree::SequenceNumberCounter;
-    use test_log::test;
+
+    in_parts!(
+        tables_are_the_same_as_from_lsm_tree,
+        check_tables_are_the_same_as_from_lsm_tree,
+        4
+    );
 
     /// Writes random versions of a few keys to two trees, and flushes one with lsm-tree.
-    #[test]
-    fn tables_are_the_same_as_from_lsm_tree() -> crate::Result<()> {
+    fn check_tables_are_the_same_as_from_lsm_tree(mut part: Part) -> crate::Result<()> {
         for seed in 1..=60_u64 {
+            if !part.has_next() {
+                continue;
+            }
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut random = move |bound: u64| {
                 state ^= state << 13;

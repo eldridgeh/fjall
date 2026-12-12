@@ -7,7 +7,12 @@ use super::{
     writer::{Fault, PersistMode, Writer},
     Journal,
 };
-use crate::{file::fsync_directory, test_disk, Error};
+use crate::{
+    file::fsync_directory,
+    test_disk,
+    test_parts::{in_parts, Part},
+    Error,
+};
 use lsm_tree::{CompressionType, ValueType};
 use std::path::Path;
 use test_log::test;
@@ -189,29 +194,17 @@ fn unfinished_rotation_then_reopen_then_power_loss() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(random_failures, check_random_failures, 8);
+
 /// Writes, syncs, failures, rotations, restarts and power losses in any order.
 ///
 /// What was reported as synced, or was there when the journals were opened, is always there
 /// later, and nothing keeps the journals from opening.
-///
-/// In several tests, because each one syncs the disk thousands of times.
-#[test]
-fn random_failures_1() -> crate::Result<()> {
-    random_failures(1..=50)
-}
-
-#[test]
-fn random_failures_2() -> crate::Result<()> {
-    random_failures(51..=100)
-}
-
-#[test]
-fn random_failures_3() -> crate::Result<()> {
-    random_failures(101..=150)
-}
-
-fn random_failures(seeds: std::ops::RangeInclusive<u64>) -> crate::Result<()> {
-    for seed in seeds {
+fn check_random_failures(mut part: Part) -> crate::Result<()> {
+    for seed in 1..=150_u64 {
+        if !part.has_next() {
+            continue;
+        }
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut random = move |bound: u64| {
             state ^= state << 13;

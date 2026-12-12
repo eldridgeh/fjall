@@ -7,7 +7,9 @@ use super::{
     guard::Guard,
 };
 use crate::{
-    batch::item::Item as BatchItem, file::fsync_directory, journal::recovery::JournalId,
+    batch::item::Item as BatchItem,
+    file::{fsync_directory, sync_file},
+    journal::recovery::JournalId,
     keyspace::InternalKeyspaceId,
 };
 use lsm_tree::{CompressionType, SeqNo, ValueType};
@@ -377,12 +379,13 @@ impl Writer {
 
         let file = self.file.get_ref();
 
-        if mode == PersistMode::SyncData {
-            file.sync_data()
+        let sync = if mode == PersistMode::SyncData {
+            File::sync_data
         } else {
-            file.sync_all()
-        }
-        .inspect_err(|e| {
+            File::sync_all
+        };
+
+        sync_file(file, sync).inspect_err(|e| {
             self.is_broken = true;
             log::error!(
                 "Failed to sync journal file at {} with mode={mode:?}: {e:?}",

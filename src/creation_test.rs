@@ -2,6 +2,7 @@
 
 use crate::{
     step::{Step, STOP_AT},
+    test_parts::{in_parts, Part},
     Database, Error, KeyspaceCreateOptions, PersistMode,
 };
 use std::path::Path;
@@ -38,8 +39,13 @@ fn assert_works(path: &Path, what: &str) -> crate::Result<()> {
     Ok(())
 }
 
-#[test]
-fn creation_stopped_at_every_step() -> crate::Result<()> {
+in_parts!(
+    creation_stopped_at_every_step,
+    check_creation_stopped_at_every_step,
+    8
+);
+
+fn check_creation_stopped_at_every_step(mut part: Part) -> crate::Result<()> {
     for step in [
         Step::DatabaseLocked,
         Step::LeftoverRemoved,
@@ -51,6 +57,9 @@ fn creation_stopped_at_every_step() -> crate::Result<()> {
         Step::MarkerNamed,
     ] {
         for before in [None, Some(Step::JournalCreated), Some(Step::MarkerSynced)] {
+            if !part.has_next() {
+                continue;
+            }
             let what = format!("stopped at {before:?}, then at {step:?}");
             let folder = tempfile::tempdir()?;
             let path = folder.path().join("db");
@@ -91,9 +100,14 @@ fn creation_of_an_older_release_stopped() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(
+    data_without_a_marker_is_left_alone,
+    check_data_without_a_marker_is_left_alone,
+    4
+);
+
 /// Without its marker, a database is not opened, and not replaced by a new one.
-#[test]
-fn data_without_a_marker_is_left_alone() -> crate::Result<()> {
+fn check_data_without_a_marker_is_left_alone(mut part: Part) -> crate::Result<()> {
     type Change = fn(&Path) -> std::io::Result<()>;
 
     let keep_only_journal: Change = |path| std::fs::remove_dir_all(path.join("keyspaces"));
@@ -123,6 +137,9 @@ fn data_without_a_marker_is_left_alone() -> crate::Result<()> {
         ("only a damaged journal", damage_journal),
     ] {
         for marker in [None, Some(&b""[..]), Some(b"FJ")] {
+            if !part.has_next() {
+                continue;
+            }
             let folder = tempfile::tempdir()?;
             {
                 let db = Database::builder(&folder).open()?;

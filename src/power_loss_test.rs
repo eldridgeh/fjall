@@ -6,6 +6,7 @@ use crate::{
     step::{Step, LOOK_AT},
     supervisor::Supervisor,
     test_disk,
+    test_parts::{in_parts, Part},
     worker_pool::sync_for_flush,
     AbstractTree, Database, Keyspace, KeyspaceCreateOptions,
 };
@@ -377,9 +378,14 @@ fn nothing_is_written_to_a_deleted_keyspace() -> crate::Result<()> {
     Ok(())
 }
 
+in_parts!(
+    delete_and_write_at_the_same_time,
+    check_delete_and_write_at_the_same_time,
+    4
+);
+
 /// Commits and flushes go on while keyspaces are created and deleted.
-#[test]
-fn delete_and_write_at_the_same_time() -> crate::Result<()> {
+fn check_delete_and_write_at_the_same_time(mut part: Part) -> crate::Result<()> {
     let folder = tempfile::tempdir()?;
     let db = Database::builder(&folder).open()?;
     let keyspace = db.keyspace("a", KeyspaceCreateOptions::default)?;
@@ -406,6 +412,9 @@ fn delete_and_write_at_the_same_time() -> crate::Result<()> {
         });
 
         for i in 0..30 {
+            if !part.has_next() {
+                continue;
+            }
             let other = db.keyspace(&format!("other-{i}"), KeyspaceCreateOptions::default)?;
             other.insert("key", "value")?;
             other.rotate_memtable()?;

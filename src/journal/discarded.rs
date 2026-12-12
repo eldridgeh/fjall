@@ -10,7 +10,7 @@
 //! `<number>-<journal ID>-<position>.tail`. The highest number is the newest.
 
 use crate::{
-    file::fsync_directory,
+    file::{fsync_directory, sync_file},
     step::{step, Step},
 };
 use std::{
@@ -82,7 +82,7 @@ pub fn keep(journal: &Path, position: u64, bytes: &[u8]) -> Result<PathBuf> {
             let mut file = File::create(&unfinished)?;
             file.write_all(bytes)?;
             step(Step::CopyWritten)?;
-            file.sync_all()?;
+            sync_file(&file, File::sync_all)?;
             drop(file);
             step(Step::CopySynced)?;
 

@@ -8,7 +8,12 @@ use super::{
     tail::check_batch,
     writer::{PersistMode, Writer},
 };
-use crate::{file::MAGIC_BYTES, Error, JournalRecoveryError};
+use crate::{
+    file::MAGIC_BYTES,
+    test_disk,
+    test_parts::{in_parts, Part},
+    Error, JournalRecoveryError,
+};
 use lsm_tree::{CompressionType, ValueType};
 use std::{ops::Range, path::PathBuf};
 use test_log::test;
@@ -182,53 +187,6 @@ fn write_without_guards(lens: &[usize]) -> Image {
     image
 }
 
-/// Which cases of a test are in one of its parts
-struct Part {
-    part: usize,
-    case: usize,
-}
-
-impl Part {
-    const COUNT: usize = 4;
-
-    /// Whether the next case is in this part.
-    fn has_next(&mut self) -> bool {
-        self.case += 1;
-        self.case % Self::COUNT == self.part
-    }
-}
-
-/// Makes several tests of one, each with a part of its cases.
-///
-/// Every case syncs a few files, so all of them together would take longer than one test may.
-macro_rules! in_parts {
-    ($name:ident, $check:ident) => {
-        mod $name {
-            use super::{$check, Part};
-
-            #[test_log::test]
-            fn part_0() -> crate::Result<()> {
-                $check(Part { part: 0, case: 0 })
-            }
-
-            #[test_log::test]
-            fn part_1() -> crate::Result<()> {
-                $check(Part { part: 1, case: 0 })
-            }
-
-            #[test_log::test]
-            fn part_2() -> crate::Result<()> {
-                $check(Part { part: 2, case: 0 })
-            }
-
-            #[test_log::test]
-            fn part_3() -> crate::Result<()> {
-                $check(Part { part: 3, case: 0 })
-            }
-        }
-    };
-}
-
 struct Recovered {
     seqnos: Vec<u64>,
     error: Option<Error>,
@@ -244,6 +202,9 @@ struct Recovered {
 }
 
 fn recover(bytes: &[u8], state: JournalState) -> crate::Result<Recovered> {
+    // Takes the place of the disk, so that no case waits for it
+    test_disk::start();
+
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("0.jnl");
     std::fs::write(&path, bytes)?;
@@ -423,7 +384,7 @@ fn empty_journal() -> crate::Result<()> {
     Ok(())
 }
 
-in_parts!(cut_off_batch, check_cut_off_batch);
+in_parts!(cut_off_batch, check_cut_off_batch, 8);
 
 /// A process can stop after any byte, and so can a file that grows.
 fn check_cut_off_batch(mut part: Part) -> crate::Result<()> {
@@ -445,7 +406,7 @@ fn check_cut_off_batch(mut part: Part) -> crate::Result<()> {
     Ok(())
 }
 
-in_parts!(power_loss, check_power_loss);
+in_parts!(power_loss, check_power_loss, 8);
 
 /// Whatever a power loss keeps of the sectors written since the last sync, and whatever the
 /// values are, the journal opens with everything up to that sync.
@@ -472,7 +433,8 @@ fn check_power_loss(mut part: Part) -> crate::Result<()> {
 
 in_parts!(
     power_loss_with_partial_sectors,
-    check_power_loss_with_partial_sectors
+    check_power_loss_with_partial_sectors,
+    8
 );
 
 /// A sector can also be written while only a part of it is filled, and then not again.
@@ -553,7 +515,8 @@ fn missing_sectors_of_synced_batches() -> crate::Result<()> {
 
 in_parts!(
     flipped_bits_of_synced_batches,
-    check_flipped_bits_of_synced_batches
+    check_flipped_bits_of_synced_batches,
+    4
 );
 
 /// One flipped bit in what was synced is always found.
@@ -610,7 +573,8 @@ fn damaged_length_before_unfinished_mark() -> crate::Result<()> {
 
 in_parts!(
     flipped_bits_of_unsynced_batches,
-    check_flipped_bits_of_unsynced_batches
+    check_flipped_bits_of_unsynced_batches,
+    4
 );
 
 /// Without a sync, the journal ends at the damaged batch.
@@ -724,7 +688,7 @@ fn damaged_compressed_value() -> crate::Result<()> {
     Ok(())
 }
 
-in_parts!(journal_without_guards, check_journal_without_guards);
+in_parts!(journal_without_guards, check_journal_without_guards, 4);
 
 /// Older releases leave no marks, so only what an unfinished write looks like is discarded.
 fn check_journal_without_guards(mut part: Part) -> crate::Result<()> {
@@ -763,7 +727,8 @@ fn power_loss_without_guards() -> crate::Result<()> {
 
 in_parts!(
     flipped_bits_without_guards,
-    check_flipped_bits_without_guards
+    check_flipped_bits_without_guards,
+    4
 );
 
 fn check_flipped_bits_without_guards(mut part: Part) -> crate::Result<()> {

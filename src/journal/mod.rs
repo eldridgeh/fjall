@@ -5,6 +5,7 @@
 pub mod batch_reader;
 pub mod entry;
 pub mod error;
+mod guard;
 pub mod manager;
 pub mod reader;
 mod recovery;
@@ -124,7 +125,7 @@ impl Journal {
     /// Persists the journal.
     pub fn persist(&self, mode: PersistMode) -> crate::Result<()> {
         let mut journal_writer = self.get_writer()?;
-        journal_writer.persist(mode).map_err(Into::into)
+        journal_writer.persist(mode)
     }
 
     pub fn recover<P: AsRef<Path>>(

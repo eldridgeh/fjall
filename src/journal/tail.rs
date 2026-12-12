@@ -16,6 +16,7 @@
 use super::{
     batch_reader::JournalState,
     entry::{Tag, CLEAR_BYTES, END_BYTES, ITEM_HEADER_BYTES, START_BYTES},
+    guard::Guard,
 };
 use crate::{file::MAGIC_BYTES, JournalRecoveryError};
 use xxhash_rust::xxh3::xxh3_64;
@@ -105,7 +106,14 @@ impl Tail<'_> {
             let Some(bytes) = self.bytes.get(at..) else {
                 return false;
             };
-            is_intact_batch(bytes, &mut work)
+
+            match check_batch(bytes, &mut work) {
+                Ok(guard) => {
+                    // A batch at another position is a copy inside of a value
+                    guard.is_none_or(|guard| guard.position == self.start + at as u64)
+                }
+                Err(NotIntact) => work == 0,
+            }
         })
     }
 }
@@ -117,51 +125,83 @@ pub fn parse_end(bytes: &[u8; END_BYTES]) -> Option<u64> {
     (*tag == u8::from(Tag::End) && magic == MAGIC_BYTES).then(|| u64::from_le_bytes(*checksum))
 }
 
-/// Whether `bytes` start with a batch that matches its checksum.
+#[derive(Debug)]
+pub struct NotIntact;
+
+/// Checks whether `bytes` start with a batch that matches its checksum, and returns its guard.
 ///
-/// Also returns `true` once `work` is used up.
-fn is_intact_batch(bytes: &[u8], work: &mut usize) -> bool {
-    check_batch(bytes, work).unwrap_or_default()
+/// Takes what it looks at from `work`, and stops when that is used up.
+pub fn check_batch(bytes: &[u8], work: &mut usize) -> Result<Option<Guard>, NotIntact> {
+    let (start, body) = bytes.split_first_chunk::<START_BYTES>().ok_or(NotIntact)?;
+    let [tag, item_count @ .., _, _, _, _, _, _, _, _] = start;
+    if *tag != u8::from(Tag::Start) {
+        return Err(NotIntact);
+    }
+    let item_count = u32::from_le_bytes(*item_count);
+
+    let mut guard = None;
+    let mut rest = body;
+    for i in 0..item_count {
+        spend(work, 1)?;
+
+        let entry = rest;
+        let entry_bytes = entry_bytes(entry).ok_or(NotIntact)?;
+        rest = entry.get(entry_bytes..).ok_or(NotIntact)?;
+
+        if i == 0 {
+            guard = entry.get(..entry_bytes).and_then(decode_guard);
+        }
+    }
+
+    let checksum = rest.first_chunk().and_then(parse_end).ok_or(NotIntact)?;
+    let items = body.get(..body.len() - rest.len()).ok_or(NotIntact)?;
+    spend(work, items.len())?;
+
+    // A start marker that does not match its guard is damaged too
+    let seqno = start.last_chunk().map(|bytes| u64::from_le_bytes(*bytes));
+    let is_start_intact =
+        guard.is_none_or(|guard| guard.item_count == item_count && Some(guard.seqno) == seqno);
+
+    if is_start_intact && xxh3_64(items) == checksum {
+        Ok(guard)
+    } else {
+        Err(NotIntact)
+    }
 }
 
-fn check_batch(bytes: &[u8], work: &mut usize) -> Option<bool> {
-    let (start, body) = bytes.split_first_chunk::<START_BYTES>()?;
-    if *start.first()? != u8::from(Tag::Start) {
-        return None;
+fn spend(work: &mut usize, amount: usize) -> Result<(), NotIntact> {
+    *work = work.saturating_sub(amount);
+    if *work == 0 {
+        Err(NotIntact)
+    } else {
+        Ok(())
     }
-    let item_count = u32::from_le_bytes(*start.get(1..)?.first_chunk()?);
+}
 
-    let mut rest = body;
-    for _ in 0..item_count {
-        let Some(left) = work.checked_sub(1) else {
-            return Some(true);
-        };
-        *work = left;
+/// Returns the size of the item or clear marker that `bytes` start with.
+fn entry_bytes(bytes: &[u8]) -> Option<usize> {
+    match Tag::try_from(*bytes.first()?).ok()? {
+        Tag::Item => {
+            let header = bytes.first_chunk::<ITEM_HEADER_BYTES>()?;
+            let (key_len, value_lens) = header.last_chunk::<10>()?.split_first_chunk()?;
+            let on_disk_value_len = value_lens.last_chunk()?;
 
-        let entry_bytes = match Tag::try_from(*rest.first()?).ok()? {
-            Tag::Item => {
-                let header = rest.first_chunk::<ITEM_HEADER_BYTES>()?;
-                let lens = header.last_chunk::<10>()?;
-                let (key_len, value_lens) = lens.split_first_chunk::<2>()?;
-                let on_disk_value_len = value_lens.last_chunk::<4>()?;
-
-                ITEM_HEADER_BYTES
-                    .checked_add(usize::from(u16::from_le_bytes(*key_len)))?
-                    .checked_add(u32::from_le_bytes(*on_disk_value_len) as usize)?
-            }
-            Tag::Clear => CLEAR_BYTES,
-            Tag::Start | Tag::End => return None,
-        };
-        rest = rest.get(entry_bytes..)?;
+            ITEM_HEADER_BYTES
+                .checked_add(usize::from(u16::from_le_bytes(*key_len)))?
+                .checked_add(u32::from_le_bytes(*on_disk_value_len) as usize)
+        }
+        Tag::Clear => Some(CLEAR_BYTES),
+        Tag::Start | Tag::End => None,
     }
+}
 
-    let checksum = parse_end(rest.first_chunk()?)?;
-    let items = body.get(..body.len() - rest.len())?;
+fn decode_guard(item: &[u8]) -> Option<Guard> {
+    let (header, rest) = item.split_first_chunk::<ITEM_HEADER_BYTES>()?;
+    let keyspace_id = u64::from_le_bytes(*header.get(3..)?.first_chunk()?);
+    let key_len = u16::from_le_bytes(*header.get(11..)?.first_chunk()?);
+    let (key, value) = rest.split_at_checked(usize::from(key_len))?;
 
-    let Some(left) = work.checked_sub(items.len()) else {
-        return Some(true);
-    };
-    *work = left;
-
-    Some(xxh3_64(items) == checksum)
+    (header.first() == Some(&u8::from(Tag::Item)) && Guard::is_guard(keyspace_id, key))
+        .then(|| Guard::decode(value))
+        .flatten()
 }

@@ -1,0 +1,285 @@
+//! Journals are compatible with releases that do not write batch guards, in both directions.
+
+use fjall::{Database, Error, KeyspaceCreateOptions, PersistMode};
+use std::path::Path;
+use test_log::test;
+
+const LARGE: usize = 20_000;
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for dirent in std::fs::read_dir(from)? {
+        let dirent = dirent?;
+        let target = to.join(dirent.file_name());
+        if dirent.file_type()?.is_dir() {
+            copy(&dirent.path(), &target)?;
+        } else if dirent.file_name() == "lock" {
+            // Cannot be read while it is locked on Windows
+            std::fs::File::create(target)?;
+        } else {
+            std::fs::copy(dirent.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// The same steps for both versions, which have different types.
+macro_rules! steps {
+    ($module:ident, $fjall:ident) => {
+        mod $module {
+            use super::LARGE;
+            use $fjall::{Database, KeyspaceCreateOptions, PersistMode};
+
+            pub fn write(db: &Database, round: u8) -> $fjall::Result<()> {
+                let a = db.keyspace("a", KeyspaceCreateOptions::default)?;
+                let b = db.keyspace("b", KeyspaceCreateOptions::default)?;
+                let cleared = db.keyspace("cleared", KeyspaceCreateOptions::default)?;
+
+                for i in 0..10u8 {
+                    let mut batch = db.batch();
+                    batch.insert(&a, [round, i], [round, i]);
+                    batch.insert(&b, [round, i], vec![i; LARGE]);
+                    batch.remove(&a, [round, i.wrapping_sub(1)]);
+                    batch.insert(&a, "last", [round, i]);
+                    batch.commit()?;
+                }
+
+                cleared.insert([round], "gone")?;
+                cleared.clear()?;
+                cleared.insert("kept", [round])?;
+
+                b.insert("removed", "gone")?;
+                b.remove("removed")?;
+
+                db.persist(PersistMode::SyncAll)?;
+
+                // Not synced
+                a.insert([round, u8::MAX], "unsynced")
+            }
+
+            pub fn check(db: &Database, rounds: u8) -> $fjall::Result<()> {
+                assert_eq!(3, db.keyspace_count());
+                let a = db.keyspace("a", KeyspaceCreateOptions::default)?;
+                let b = db.keyspace("b", KeyspaceCreateOptions::default)?;
+                let cleared = db.keyspace("cleared", KeyspaceCreateOptions::default)?;
+
+                for round in 0..rounds {
+                    for i in 0..10u8 {
+                        let value = a.get([round, i])?;
+                        if i == 9 {
+                            assert_eq!(Some(&[round, i][..]), value.as_deref());
+                        } else {
+                            assert!(value.is_none());
+                        }
+                        assert_eq!(Some(&vec![i; LARGE][..]), b.get([round, i])?.as_deref());
+                    }
+                    assert_eq!(Some(&b"unsynced"[..]), a.get([round, u8::MAX])?.as_deref());
+                }
+
+                let round = rounds - 1;
+                assert_eq!(Some(&[round, 9][..]), a.get("last")?.as_deref());
+                assert_eq!(usize::from(rounds) * 2 + 1, a.len()?);
+                assert_eq!(usize::from(rounds) * 10, b.len()?);
+                assert_eq!(1, cleared.len()?);
+                assert_eq!(Some(&[round][..]), cleared.get("kept")?.as_deref());
+                Ok(())
+            }
+        }
+    };
+}
+
+steps!(current, fjall);
+steps!(released, fjall_3_1_13);
+
+/// Both versions take turns on one database. Each opens it as the other one left it, once
+/// closed and once as it was on disk while it was open.
+fn take_turns(current_first: bool) {
+    let folder = tempfile::tempdir().expect("should create folder");
+    let mut path = folder.path().join("0");
+
+    for round in 0..6u8 {
+        let next = folder.path().join(format!("{}", round + 1));
+
+        if (round % 2 == 0) == current_first {
+            let db = Database::builder(&path).open().expect("should open");
+            if round > 0 {
+                current::check(&db, round).expect("should read");
+            }
+            current::write(&db, round).expect("should write");
+            current::check(&db, round + 1).expect("should read");
+            if round % 4 < 2 {
+                copy(&path, &next).expect("should copy");
+                path = next;
+            }
+        } else {
+            let db = fjall_3_1_13::Database::builder(&path)
+                .open()
+                .expect("should open");
+            if round > 0 {
+                released::check(&db, round).expect("should read");
+            }
+            released::write(&db, round).expect("should write");
+            released::check(&db, round + 1).expect("should read");
+            if round % 4 < 2 {
+                copy(&path, &next).expect("should copy");
+                path = next;
+            }
+        }
+    }
+
+    let db = Database::builder(&path).open().expect("should open");
+    current::check(&db, 6).expect("should read");
+    drop(db);
+
+    let db = fjall_3_1_13::Database::builder(&path)
+        .open()
+        .expect("should open");
+    released::check(&db, 6).expect("should read");
+}
+
+#[test]
+fn journal_released_then_current() {
+    take_turns(false);
+}
+
+#[test]
+fn journal_current_then_released() {
+    take_turns(true);
+}
+
+/// Bytes that do not compress, so that a journal fills up.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(len.div_ceil(8))
+    .flatten()
+    .collect()
+}
+
+/// Fills more than one journal. The keyspace "small" is not flushed, so no journal is evicted.
+macro_rules! fill_journals {
+    ($fjall:ident, $path:expr) => {{
+        let db = $fjall::Database::builder($path)
+            .open()
+            .expect("should open");
+        let small = db
+            .keyspace("small", $fjall::KeyspaceCreateOptions::default)
+            .expect("should open keyspace");
+        let large = db
+            .keyspace("large", || {
+                $fjall::KeyspaceCreateOptions::default().max_memtable_size(8_000_000)
+            })
+            .expect("should open keyspace");
+
+        let value = noise(4_000_000);
+        for i in 0..20u8 {
+            let mut batch = db.batch();
+            batch.insert(&small, [i], [i]);
+            batch.insert(&large, [i], value.clone());
+            batch.commit().expect("should commit");
+        }
+        db.persist($fjall::PersistMode::SyncAll)
+            .expect("should sync");
+        large.rotate_memtable_and_wait().expect("should flush");
+        assert!(db.journal_count() > 1, "should have a sealed journal");
+    }};
+}
+
+macro_rules! check_journals {
+    ($fjall:ident, $path:expr) => {{
+        let db = $fjall::Database::builder($path)
+            .open()
+            .expect("should open");
+        let small = db
+            .keyspace("small", $fjall::KeyspaceCreateOptions::default)
+            .expect("should open keyspace");
+        let large = db
+            .keyspace("large", $fjall::KeyspaceCreateOptions::default)
+            .expect("should open keyspace");
+
+        for i in 0..20u8 {
+            assert_eq!(
+                Some(&[i][..]),
+                small.get([i]).expect("should read").as_deref()
+            );
+            assert_eq!(Some(4_000_000), large.size_of([i]).expect("should read"),);
+        }
+    }};
+}
+
+#[test]
+fn sealed_journals_released_then_current() {
+    let folder = tempfile::tempdir().expect("should create folder");
+    fill_journals!(fjall_3_1_13, folder.path());
+    check_journals!(fjall, folder.path());
+}
+
+#[test]
+fn sealed_journals_current_then_released() {
+    let folder = tempfile::tempdir().expect("should create folder");
+    fill_journals!(fjall, folder.path());
+    check_journals!(fjall_3_1_13, folder.path());
+}
+
+/// A damaged start marker is never replayed, see upstream issue 364.
+#[test]
+fn journal_start_marker_is_checked() -> fjall::Result<()> {
+    const START_BYTES: usize = 13;
+
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("db").join("0.jnl");
+    let mut starts = vec![];
+
+    {
+        let db = Database::builder(folder.path().join("db")).open()?;
+        let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
+
+        for i in 0..3u8 {
+            // The batch is written after everything that is not zero
+            let journal = std::fs::read(&path)?;
+            starts.push(journal.iter().rposition(|x| *x != 0).map_or(0, |x| x + 1));
+
+            keyspace.insert("last", [i])?;
+            db.persist(PersistMode::SyncAll)?;
+        }
+    }
+
+    // Most of the preallocated zeros are left out, because the journal is copied many times
+    let mut journal = std::fs::read(&path)?;
+    let used = journal.iter().rposition(|x| *x != 0).map_or(0, |x| x + 1);
+    journal.truncate(used + 10_000);
+    std::fs::write(&path, &journal)?;
+
+    for start in starts {
+        for at in start..start + START_BYTES {
+            for bit in 0..8 {
+                let damaged = folder.path().join("damaged");
+                copy(&folder.path().join("db"), &damaged)?;
+
+                let path = damaged.join("0.jnl");
+                let mut journal = journal.clone();
+                journal[at] ^= 1 << bit;
+                std::fs::write(&path, &journal)?;
+
+                assert!(
+                    matches!(
+                        Database::builder(&damaged).open(),
+                        Err(Error::JournalRecovery(_)),
+                    ),
+                    "bit {bit} of byte {at}",
+                );
+                assert!(journal == std::fs::read(&path)?);
+
+                std::fs::remove_dir_all(damaged)?;
+            }
+        }
+    }
+
+    Ok(())
+}

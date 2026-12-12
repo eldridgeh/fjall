@@ -4,6 +4,7 @@
 
 use super::{
     entry::END_BYTES,
+    guard::Guard,
     reader::JournalReader,
     tail::{self, Tail},
 };
@@ -35,10 +36,13 @@ pub enum JournalState {
     Sealed,
 }
 
-/// Why no batch could be read
+/// What was found instead of a batch to replay
 enum Stop {
     /// Reading failed, which says nothing about what the journal holds
     Failed(crate::Error),
+
+    /// The batch at this position is a sync mark
+    SyncMark,
 
     /// There is no intact batch at this position
     NoBatch {
@@ -92,8 +96,23 @@ impl JournalBatchReader {
         let mut items = Vec::with_capacity(10);
         let mut cleared_keyspaces = Vec::new();
 
-        for _ in 0..item_count {
+        let mut has_guard = false;
+
+        for i in 0..item_count {
             match self.read_entry(&mut hasher)? {
+                Entry::Item {
+                    keyspace_id,
+                    key,
+                    value,
+                    ..
+                } if i == 0 && Guard::is_guard(keyspace_id, &key) => {
+                    if Guard::decode(&value)
+                        .is_none_or(|guard| (guard.item_count, guard.seqno) != (item_count, seqno))
+                    {
+                        return Err(self.no_batch(JournalRecoveryError::ChecksumMismatch));
+                    }
+                    has_guard = true;
+                }
                 Entry::Item {
                     keyspace_id,
                     key,
@@ -120,12 +139,15 @@ impl JournalBatchReader {
             .map_err(|e| stop(e.into(), self.reader.pos()))?;
 
         match tail::parse_end(&end) {
-            Some(checksum) if checksum == hasher.digest() => Ok(Batch {
+            Some(checksum) if checksum != hasher.digest() => {
+                Err(self.no_batch(JournalRecoveryError::ChecksumMismatch))
+            }
+            Some(_) if has_guard && item_count == 1 => Err(Stop::SyncMark),
+            Some(_) => Ok(Batch {
                 seqno,
                 items,
                 cleared_keyspaces,
             }),
-            Some(_) => Err(self.no_batch(JournalRecoveryError::ChecksumMismatch)),
             None => Err(self.no_batch(JournalRecoveryError::TooManyItems)),
         }
     }
@@ -197,19 +219,22 @@ impl Iterator for JournalBatchReader {
             return None;
         }
 
-        match self.read_batch() {
-            Ok(batch) => {
-                self.last_valid_pos = self.reader.pos();
-                Some(Ok(batch))
-            }
-            Err(stop) => {
-                self.is_finished = true;
-
-                match stop {
-                    Stop::Failed(e) => Some(Err(e)),
-                    Stop::NoBatch { reason, reached } => {
-                        self.finish(reason, reached).err().map(Err)
-                    }
+        loop {
+            match self.read_batch() {
+                Ok(batch) => {
+                    self.last_valid_pos = self.reader.pos();
+                    return Some(Ok(batch));
+                }
+                Err(Stop::SyncMark) => {
+                    self.last_valid_pos = self.reader.pos();
+                }
+                Err(Stop::Failed(e)) => {
+                    self.is_finished = true;
+                    return Some(Err(e));
+                }
+                Err(Stop::NoBatch { reason, reached }) => {
+                    self.is_finished = true;
+                    return self.finish(reason, reached).err().map(Err);
                 }
             }
         }

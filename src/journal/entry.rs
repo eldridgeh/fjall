@@ -14,6 +14,9 @@ use std::io::{Read, Write};
 ///
 /// - The start entry contains the numbers of items. If the numbers of items following doesn't match, the batch is broken.
 ///
+/// - The first item is a [`Guard`](super::guard::Guard), which repeats the start entry, because the checksum only
+///   covers the items. Batches written by releases before it was added have none.
+///
 /// - The end entry contains a checksum value. If the checksum of the items doesn't match that, the batch is broken.
 ///
 /// - The end entry terminates each batch with the magic string: [`TRAILER_MAGIC`].

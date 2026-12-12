@@ -2,7 +2,10 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::entry::{serialize_marker_item, Entry};
+use super::{
+    entry::{serialize_marker_item, Entry},
+    guard::Guard,
+};
 use crate::{
     batch::item::Item as BatchItem, file::fsync_directory, journal::recovery::JournalId,
     keyspace::InternalKeyspaceId,
@@ -10,10 +13,10 @@ use crate::{
 use lsm_tree::{CompressionType, SeqNo, ValueType};
 use std::{
     fs::{File, OpenOptions},
-    hash::Hasher,
     io::{BufWriter, Seek, Write},
     path::{Path, PathBuf},
 };
+use xxhash_rust::xxh3::Xxh3;
 
 // TODO: this should be a database configuration
 pub const PRE_ALLOCATED_BYTES: u64 = 64 * 1_024 * 1_024;
@@ -25,6 +28,19 @@ pub struct Writer {
     file: BufWriter<File>,
     buf: Vec<u8>,
     is_buffer_dirty: bool,
+
+    /// Where the next batch starts, once it is known: a reopened journal may still be cut off
+    /// before its first write
+    position: Option<u64>,
+
+    /// How much of the journal is known to be synced
+    synced: u64,
+
+    /// Whether a batch was written since the last sync mark
+    is_sync_unmarked: bool,
+
+    /// Whether a write or a sync failed, which leaves the end of the journal unknown
+    is_broken: bool,
 
     compression: CompressionType,
     compression_threshold: usize,
@@ -64,6 +80,11 @@ impl Writer {
     }
 
     pub fn rotate(&mut self) -> crate::Result<(PathBuf, PathBuf)> {
+        // The next journal is created once this one is synced, so the mark that ends it is
+        // synced too
+        if self.is_sync_unmarked && !self.is_broken {
+            self.write_sync_mark()?;
+        }
         self.persist(PersistMode::SyncAll)?;
 
         log::debug!(
@@ -144,6 +165,10 @@ impl Writer {
             file: BufWriter::new(file),
             buf: Vec::new(),
             is_buffer_dirty: false,
+            position: Some(0),
+            synced: 0,
+            is_sync_unmarked: false,
+            is_broken: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -177,6 +202,10 @@ impl Writer {
                 file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
                 buf: Vec::new(),
                 is_buffer_dirty: false,
+                position: Some(0),
+                synced: 0,
+                is_sync_unmarked: false,
+                is_broken: false,
                 compression: CompressionType::None,
                 compression_threshold: 0,
             });
@@ -194,25 +223,24 @@ impl Writer {
             file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
             buf: Vec::new(),
             is_buffer_dirty: false,
+            position: None,
+            synced: 0,
+            is_sync_unmarked: false,
+            is_broken: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
     }
 
     /// Persists the journal file.
-    pub(crate) fn persist(&mut self, mode: PersistMode) -> std::io::Result<()> {
+    pub(crate) fn persist(&mut self, mode: PersistMode) -> crate::Result<()> {
         log::trace!(
             "Persisting journal at {} with mode={mode:?}",
             self.path.display(),
         );
 
         if self.is_buffer_dirty {
-            self.file.flush().inspect_err(|e| {
-                log::error!(
-                    "Failed to flush journal IO buffers at {}: {e:?}",
-                    self.path.display(),
-                );
-            })?;
+            self.flush()?;
             self.is_buffer_dirty = false;
         }
 
@@ -229,30 +257,143 @@ impl Writer {
                     self.path.display(),
                 );
             }),
-            PersistMode::Buffer => Ok(()),
+            PersistMode::Buffer => return Ok(()),
         }
+        .inspect_err(|_| {
+            self.is_broken = true;
+        })?;
+
+        // NOTE: After a failed write or sync, a sync that succeeds says nothing about the bytes
+        // before it
+        if self.is_broken {
+            return Ok(());
+        }
+
+        if let Some(position) = self.position {
+            self.synced = position;
+        }
+
+        if self.is_sync_unmarked {
+            self.write_sync_mark()?;
+            self.flush()?;
+        }
+
+        Ok(())
     }
 
-    /// Writes a batch start marker to the journal
-    fn write_start(&mut self, item_count: u32, seqno: SeqNo) -> Result<usize, crate::Error> {
-        debug_assert!(self.buf.is_empty());
+    /// Hands the written bytes to the operating system.
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush().inspect_err(|e| {
+            self.is_broken = true;
+            log::error!(
+                "Failed to flush journal IO buffers at {}: {e:?}",
+                self.path.display(),
+            );
+        })
+    }
 
+    /// Writes out `buf`, and clears it.
+    fn write_buf(&mut self) -> std::io::Result<usize> {
+        let len = self.buf.len();
+
+        self.file.write_all(&self.buf).inspect_err(|_| {
+            self.is_broken = true;
+        })?;
+        self.buf.clear();
+
+        if let Some(position) = &mut self.position {
+            *position += len as u64;
+        }
+
+        Ok(len)
+    }
+
+    /// Writes what every batch starts with: the start marker, and the guard that repeats it.
+    ///
+    /// `item_count` does not include the guard.
+    fn write_start(
+        &mut self,
+        item_count: usize,
+        seqno: SeqNo,
+        hasher: &mut Xxh3,
+    ) -> crate::Result<usize> {
+        let item_count = u32::try_from(item_count)
+            .ok()
+            .and_then(|count| count.checked_add(1))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a batch cannot have that many items",
+                )
+            })?;
+
+        let position = if let Some(position) = self.position {
+            position
+        } else {
+            // Recovery synced the journal and cut off what came after its last batch. It is
+            // opened for appending, so the batch goes to its end.
+            let len = self.len()?;
+            self.position = Some(len);
+            self.synced = len;
+            len
+        };
+
+        self.buf.clear();
         Entry::Start { item_count, seqno }.encode_into(&mut self.buf)?;
 
-        self.file.write_all(&self.buf)?;
+        let start_bytes = self.buf.len();
+        Guard {
+            item_count,
+            seqno,
+            position,
+            synced: self.synced,
+        }
+        .encode_into(&mut self.buf)?;
 
-        Ok(self.buf.len())
+        hasher.update(self.buf.get(start_bytes..).unwrap_or_default());
+
+        self.write_buf().map_err(Into::into)
+    }
+
+    /// Writes an item or clear marker that was put into `buf`.
+    fn write_entry(&mut self, hasher: &mut Xxh3) -> crate::Result<usize> {
+        hasher.update(&self.buf);
+        self.write_buf().map_err(Into::into)
     }
 
     /// Writes a batch end marker to the journal
-    fn write_end(&mut self, checksum: u64) -> Result<usize, crate::Error> {
+    fn write_end(&mut self, hasher: &Xxh3) -> crate::Result<usize> {
         debug_assert!(self.buf.is_empty());
 
-        Entry::End(checksum).encode_into(&mut self.buf)?;
+        Entry::End(hasher.digest()).encode_into(&mut self.buf)?;
 
-        self.file.write_all(&self.buf)?;
+        self.write_buf().map_err(Into::into)
+    }
 
-        Ok(self.buf.len())
+    /// Writes a batch that only has a guard.
+    ///
+    /// What is synced and then damaged would otherwise look like a write that never reached the
+    /// disk, if no other batch follows. The mark itself is not synced: it does not have to
+    /// survive a power loss right after the sync, only be there when the bytes before it are
+    /// damaged later.
+    fn write_sync_mark(&mut self) -> crate::Result<()> {
+        let mut hasher = Xxh3::default();
+
+        self.write_start(0, 0, &mut hasher)?;
+        self.write_end(&hasher)?;
+
+        self.is_buffer_dirty = true;
+        self.is_sync_unmarked = false;
+
+        Ok(())
+    }
+
+    fn compression_for(&self, value: &[u8]) -> CompressionType {
+        if self.compression_threshold > 0 && value.len() >= self.compression_threshold {
+            self.compression
+        } else {
+            CompressionType::None
+        }
     }
 
     pub(crate) fn write_raw(
@@ -264,35 +405,22 @@ impl Writer {
         seqno: u64,
     ) -> crate::Result<usize> {
         self.is_buffer_dirty = true;
+        self.is_sync_unmarked = true;
 
-        let mut hasher = xxhash_rust::xxh3::Xxh3::default();
-        let mut byte_count = 0;
+        let mut hasher = Xxh3::default();
+        let mut byte_count = self.write_start(1, seqno, &mut hasher)?;
 
-        self.buf.clear();
-        byte_count += self.write_start(1, seqno)?;
-        self.buf.clear();
-
+        let compression = self.compression_for(value);
         serialize_marker_item(
             &mut self.buf,
             keyspace_id,
             key,
             value,
             value_type,
-            if self.compression_threshold > 0 && value.len() >= self.compression_threshold {
-                self.compression
-            } else {
-                CompressionType::None
-            },
+            compression,
         )?;
-
-        self.file.write_all(&self.buf)?;
-
-        hasher.update(&self.buf);
-        byte_count += self.buf.len();
-
-        self.buf.clear();
-        let checksum = hasher.finish();
-        byte_count += self.write_end(checksum)?;
+        byte_count += self.write_entry(&mut hasher)?;
+        byte_count += self.write_end(&hasher)?;
 
         Ok(byte_count)
     }
@@ -303,22 +431,14 @@ impl Writer {
         seqno: SeqNo,
     ) -> crate::Result<usize> {
         self.is_buffer_dirty = true;
+        self.is_sync_unmarked = true;
 
-        let mut hasher = xxhash_rust::xxh3::Xxh3::default();
-        let mut byte_count = 0;
-
-        self.buf.clear();
-        byte_count += self.write_start(1, seqno)?;
-        self.buf.clear();
+        let mut hasher = Xxh3::default();
+        let mut byte_count = self.write_start(1, seqno, &mut hasher)?;
 
         Entry::Clear { keyspace_id }.encode_into(&mut self.buf)?;
-        self.file.write_all(&self.buf)?;
-        hasher.update(&self.buf);
-        byte_count += self.buf.len();
-
-        self.buf.clear();
-        let checksum = hasher.finish();
-        byte_count += self.write_end(checksum)?;
+        byte_count += self.write_entry(&mut hasher)?;
+        byte_count += self.write_end(&hasher)?;
 
         Ok(byte_count)
     }
@@ -334,46 +454,27 @@ impl Writer {
         }
 
         self.is_buffer_dirty = true;
+        self.is_sync_unmarked = true;
 
-        self.buf.clear();
-
-        // NOTE: entries.len() is surely never > u32::MAX
-        #[expect(clippy::cast_possible_truncation)]
-        let item_count = batch_size as u32;
-
-        let mut hasher = xxhash_rust::xxh3::Xxh3::default();
-        let mut byte_count = 0;
-
-        byte_count += self.write_start(item_count, seqno)?;
-        self.buf.clear();
+        let mut hasher = Xxh3::default();
+        let mut byte_count = self.write_start(batch_size, seqno, &mut hasher)?;
 
         for item in items {
             debug_assert!(self.buf.is_empty());
 
+            let compression = self.compression_for(&item.value);
             serialize_marker_item(
                 &mut self.buf,
                 item.keyspace.id,
                 &item.key,
                 &item.value,
                 item.value_type,
-                if self.compression_threshold > 0 && item.value.len() >= self.compression_threshold
-                {
-                    self.compression
-                } else {
-                    CompressionType::None
-                },
+                compression,
             )?;
-
-            self.file.write_all(&self.buf)?;
-
-            hasher.update(&self.buf);
-            byte_count += self.buf.len();
-
-            self.buf.clear();
+            byte_count += self.write_entry(&mut hasher)?;
         }
 
-        let checksum = hasher.finish();
-        byte_count += self.write_end(checksum)?;
+        byte_count += self.write_end(&hasher)?;
 
         Ok(byte_count)
     }

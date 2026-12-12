@@ -5,7 +5,9 @@
 use crate::{
     file::{KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
     journal::{
-        batch_reader::JournalBatchReader, manager::EvictionWatermark, reader::JournalReader,
+        batch_reader::{JournalBatchReader, JournalState},
+        manager::EvictionWatermark,
+        reader::JournalReader,
     },
     keyspace::{
         apply_to_base_config, options::CreateOptions as KeyspaceCreateOptions, InternalKeyspaceId,
@@ -149,7 +151,7 @@ pub fn recover_sealed_memtables(
         log::debug!("Replaying sealed journal at {}", journal_path.display());
 
         let raw_reader = JournalReader::new(journal_path)?;
-        let reader = JournalBatchReader::new(raw_reader);
+        let reader = JournalBatchReader::new(raw_reader, JournalState::Sealed);
 
         let mut watermarks: HashMap<_, EvictionWatermark> = HashMap::default();
 

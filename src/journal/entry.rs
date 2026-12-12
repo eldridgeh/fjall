@@ -38,6 +38,19 @@ pub enum Entry {
     },
 }
 
+/// Size of a start marker: its tag, the item count and the seqno
+pub const START_BYTES: usize = 1 + 4 + 8;
+
+/// Size of an end marker: its tag, the checksum and the trailer
+pub const END_BYTES: usize = 1 + 8 + MAGIC_BYTES.len();
+
+/// Size of an item before its key: its tag, value type, compression, keyspace ID, key length,
+/// value length and on-disk value length
+pub const ITEM_HEADER_BYTES: usize = 1 + 1 + 1 + 8 + 2 + 4 + 4;
+
+/// Size of a clear marker: its tag and the keyspace ID
+pub const CLEAR_BYTES: usize = 1 + 8;
+
 pub fn serialize_marker_item<W: Write>(
     writer: &mut W,
     keyspace_id: InternalKeyspaceId,
@@ -84,6 +97,7 @@ pub fn serialize_marker_item<W: Write>(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 pub enum Tag {
     Start = 1,
     Item = 2,
@@ -156,8 +170,23 @@ impl Entry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_from<R: Read>(reader: &mut R) -> Result<Self, crate::Error> {
-        match reader.read_u8()?.try_into()? {
+        let tag = reader.read_u8()?.try_into()?;
+        Self::decode_body(tag, reader, u64::MAX)
+    }
+
+    /// Decodes the entry that follows `tag`.
+    ///
+    /// `remaining` is how many bytes the journal holds after the tag. The lengths in an
+    /// item are not verified before its batch's checksum is, so one that runs past the end
+    /// of the journal is refused before anything is allocated for it.
+    pub(crate) fn decode_body<R: Read>(
+        tag: Tag,
+        reader: &mut R,
+        remaining: u64,
+    ) -> Result<Self, crate::Error> {
+        match tag {
             Tag::Start => {
                 let item_count = reader.read_u32::<LittleEndian>()?;
                 let seqno = reader.read_u64::<LittleEndian>()?;
@@ -183,11 +212,20 @@ impl Entry {
                 // Read on-disk value size
                 let on_disk_value_len = reader.read_u32::<LittleEndian>()?;
 
+                if u64::from(key_len) + u64::from(on_disk_value_len) > remaining {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+
                 let key = Slice::from_reader(reader, usize::from(key_len))?;
 
                 let value = match compression {
                     CompressionType::None => {
-                        debug_assert_eq!(value_len, on_disk_value_len);
+                        if value_len != on_disk_value_len {
+                            log::error!("Uncompressed value has two different lengths");
+                            return Err(crate::Error::JournalRecovery(
+                                crate::JournalRecoveryError::InvalidEntry,
+                            ));
+                        }
                         Slice::from_reader(reader, on_disk_value_len as usize)?
                     }
 
@@ -195,6 +233,12 @@ impl Entry {
                     CompressionType::Lz4 => {
                         let compressed_value =
                             Slice::from_reader(reader, on_disk_value_len as usize)?;
+
+                        // LZ4 cannot expand a block more than 255 times
+                        if u64::from(value_len) > u64::from(on_disk_value_len) * 255 {
+                            log::error!("Decompressed size is impossible for its compressed size");
+                            return Err(crate::Error::Decompress(CompressionType::Lz4));
+                        }
 
                         #[warn(unsafe_code)]
                         let mut value = unsafe { Slice::builder_unzeroed(value_len as usize) };

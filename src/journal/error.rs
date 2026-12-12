@@ -39,6 +39,13 @@ pub enum RecoveryError {
     /// The checksum value does not match the expected value
     ChecksumMismatch,
 
+    /// An entry could not be decoded
+    InvalidEntry,
+
+    /// A damaged batch is followed by an intact one, so it is not an unfinished write at the
+    /// end of the journal
+    MidJournalCorruption,
+
     /// An unparseable journal file name was encountered
     InvalidFileName,
 }

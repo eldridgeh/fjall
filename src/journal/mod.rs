@@ -8,14 +8,17 @@ pub mod error;
 pub mod manager;
 pub mod reader;
 mod recovery;
+mod tail;
 pub mod writer;
 
+#[cfg(test)]
+mod tail_test;
 #[cfg(test)]
 mod test;
 
 use self::writer::PersistMode;
 use crate::file::fsync_directory;
-use batch_reader::JournalBatchReader;
+use batch_reader::{JournalBatchReader, JournalState};
 use lsm_tree::CompressionType;
 use reader::JournalReader;
 use recovery::{recover_journals, RecoveryResult};
@@ -115,7 +118,7 @@ impl Journal {
 
     pub fn get_reader(&self) -> crate::Result<JournalBatchReader> {
         let raw_reader = JournalReader::new(self.path()?)?;
-        Ok(JournalBatchReader::new(raw_reader))
+        Ok(JournalBatchReader::new(raw_reader, JournalState::Active))
     }
 
     /// Persists the journal.

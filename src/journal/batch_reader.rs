@@ -2,10 +2,14 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::reader::JournalReader;
+use super::{
+    entry::END_BYTES,
+    reader::JournalReader,
+    tail::{self, Tail},
+};
 use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
 use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
-use std::{fs::OpenOptions, hash::Hasher};
+use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug)]
 pub struct ReadBatchItem {
@@ -22,193 +26,190 @@ pub struct Batch {
     pub(crate) cleared_keyspaces: Vec<InternalKeyspaceId>,
 }
 
+/// Whether a journal was still written to when the database was last open
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JournalState {
+    Active,
+
+    /// The journal was synced as a whole before the next one was created
+    Sealed,
+}
+
+/// Why no batch could be read
+enum Stop {
+    /// Reading failed, which says nothing about what the journal holds
+    Failed(crate::Error),
+
+    /// There is no intact batch at this position
+    NoBatch {
+        reason: JournalRecoveryError,
+
+        /// Where the entry that could not be accepted ends
+        reached: u64,
+    },
+}
+
+/// Reads the batches in a journal file.
+///
+/// Where no further batch can be read, the journal either ends (cleanly, or in a batch that
+/// was still being written when the process or the machine stopped), or it is damaged. The end
+/// is cut off, so that the next batch is written after the last intact one. Damage is an
+/// error, and leaves the file as it is. [`Tail`] tells the two apart.
 #[expect(clippy::module_name_repetitions)]
 pub struct JournalBatchReader {
     reader: JournalReader,
-    items: Vec<ReadBatchItem>,
-    cleared_keyspaces: Vec<InternalKeyspaceId>,
-    is_in_batch: bool,
-    batch_counter: u32,
-    batch_seqno: SeqNo,
+    state: JournalState,
+
+    /// End of the last intact batch
     last_valid_pos: u64,
-    checksum_builder: xxhash_rust::xxh3::Xxh3,
+
+    is_finished: bool,
 }
 
 impl JournalBatchReader {
-    pub fn new(reader: JournalReader) -> Self {
+    pub fn new(reader: JournalReader, state: JournalState) -> Self {
         Self {
             reader,
-            items: Vec::with_capacity(10),
-            cleared_keyspaces: Vec::new(),
-            checksum_builder: xxhash_rust::xxh3::Xxh3::new(),
-            is_in_batch: false,
-            batch_seqno: 0,
+            state,
             last_valid_pos: 0,
-            batch_counter: 0,
+            is_finished: false,
         }
     }
 
-    // TODO: reallocate space
-    fn truncate_to(&self, last_valid_pos: u64) -> crate::Result<()> {
-        log::trace!("Truncating journal to {last_valid_pos}");
+    fn read_entry(&mut self, hasher: &mut Xxh3) -> Result<Entry, Stop> {
+        self.reader
+            .read_entry(hasher)
+            .map_err(|e| stop(e, self.reader.pos()))
+    }
 
-        // TODO: on windows, reading file probably needs to be closed first...?
+    fn read_batch(&mut self) -> Result<Batch, Stop> {
+        // The checksum covers the items only
+        let Entry::Start { item_count, seqno } = self.read_entry(&mut Xxh3::new())? else {
+            return Err(self.no_batch(JournalRecoveryError::InvalidEntry));
+        };
 
-        let file = OpenOptions::new().write(true).open(&self.reader.path)?;
-        file.set_len(last_valid_pos)?;
-        file.sync_all()?;
+        let mut hasher = Xxh3::new();
+        let mut items = Vec::with_capacity(10);
+        let mut cleared_keyspaces = Vec::new();
+
+        for _ in 0..item_count {
+            match self.read_entry(&mut hasher)? {
+                Entry::Item {
+                    keyspace_id,
+                    key,
+                    value,
+                    value_type,
+                    compression: _,
+                } => items.push(ReadBatchItem {
+                    keyspace_id,
+                    key,
+                    value,
+                    value_type,
+                }),
+                Entry::Clear { keyspace_id } => cleared_keyspaces.push(keyspace_id),
+                Entry::Start { .. } | Entry::End(_) => {
+                    return Err(self.no_batch(JournalRecoveryError::InsufficientLength));
+                }
+            }
+        }
+
+        // Read as a whole, so that `reached` is the end of the batch whatever these bytes are
+        let mut end = [0; END_BYTES];
+        self.reader
+            .read_raw(&mut end)
+            .map_err(|e| stop(e.into(), self.reader.pos()))?;
+
+        match tail::parse_end(&end) {
+            Some(checksum) if checksum == hasher.digest() => Ok(Batch {
+                seqno,
+                items,
+                cleared_keyspaces,
+            }),
+            Some(_) => Err(self.no_batch(JournalRecoveryError::ChecksumMismatch)),
+            None => Err(self.no_batch(JournalRecoveryError::TooManyItems)),
+        }
+    }
+
+    fn no_batch(&self, reason: JournalRecoveryError) -> Stop {
+        Stop::NoBatch {
+            reason,
+            reached: self.reader.pos(),
+        }
+    }
+
+    /// Ends the journal after the last intact batch, unless what follows is damage.
+    fn finish(&mut self, reason: JournalRecoveryError, reached: u64) -> crate::Result<()> {
+        let start = self.last_valid_pos;
+        let bytes = self.reader.read_tail(start)?;
+
+        if !bytes.is_empty() {
+            let path = self.reader.path.display();
+            let tail = Tail {
+                bytes: &bytes,
+                start,
+                reached,
+                state: self.state,
+            };
+
+            if let Some(reason) = tail.damage(reason) {
+                log::error!(
+                    "Journal {path} is damaged at {start}, and what follows is not an unfinished write: {reason}",
+                );
+                return Err(crate::Error::JournalRecovery(reason));
+            }
+
+            log::warn!(
+                "Journal {path} ends in an unfinished write at {start}, discarding {} bytes",
+                bytes.len(),
+            );
+        }
+
+        self.reader.truncate(start)?;
 
         Ok(())
     }
+}
 
-    fn on_close(&self) -> crate::Result<()> {
-        if self.is_in_batch {
-            log::debug!("Invalid batch: missing terminator, but last batch, so probably incomplete, discarding to keep atomicity");
-
-            // Discard batch
-            self.truncate_to(self.last_valid_pos)?;
+fn stop(error: crate::Error, pos: u64) -> Stop {
+    match error {
+        crate::Error::Io(e) | crate::Error::Storage(lsm_tree::Error::Io(e)) => {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Stop::NoBatch {
+                    reason: JournalRecoveryError::InsufficientLength,
+                    reached: u64::MAX,
+                }
+            } else {
+                Stop::Failed(e.into())
+            }
         }
-
-        Ok(())
+        _ => Stop::NoBatch {
+            reason: JournalRecoveryError::InvalidEntry,
+            reached: pos,
+        },
     }
 }
 
 impl Iterator for JournalBatchReader {
     type Item = crate::Result<Batch>;
 
-    #[expect(clippy::too_many_lines)]
     fn next(&mut self) -> Option<Self::Item> {
-        use crate::Error::JournalRecovery;
+        if self.is_finished {
+            return None;
+        }
 
-        loop {
-            let Some(item) = self.reader.next() else {
-                fail_iter!(self.on_close());
-                return None;
-            };
-            let item = fail_iter!(item);
+        match self.read_batch() {
+            Ok(batch) => {
+                self.last_valid_pos = self.reader.pos();
+                Some(Ok(batch))
+            }
+            Err(stop) => {
+                self.is_finished = true;
 
-            let journal_file_pos = self.reader.last_valid_pos;
-
-            match item {
-                Entry::Start { item_count, seqno } => {
-                    if self.is_in_batch {
-                        log::debug!("Invalid batch: found batch start inside batch");
-
-                        // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
-
-                        return None;
+                match stop {
+                    Stop::Failed(e) => Some(Err(e)),
+                    Stop::NoBatch { reason, reached } => {
+                        self.finish(reason, reached).err().map(Err)
                     }
-
-                    self.is_in_batch = true;
-                    self.batch_counter = item_count;
-                    self.batch_seqno = seqno;
-                }
-                Entry::End(expected_checksum) => {
-                    if self.batch_counter > 0 {
-                        log::error!("Invalid batch: insufficient length");
-                        return Some(Err(JournalRecovery(
-                            JournalRecoveryError::InsufficientLength,
-                        )));
-                    }
-
-                    if !self.is_in_batch {
-                        log::error!("Invalid batch: found end marker without start marker");
-
-                        // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
-
-                        return None;
-                    }
-
-                    let got_checksum = self.checksum_builder.finish();
-                    self.checksum_builder = xxhash_rust::xxh3::Xxh3::new();
-
-                    if got_checksum != expected_checksum {
-                        log::error!("Invalid batch: checksum check failed, expected: {expected_checksum}, got: {got_checksum}");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::ChecksumMismatch)));
-                    }
-
-                    // Reset all variables
-                    self.is_in_batch = false;
-                    self.batch_counter = 0;
-
-                    self.last_valid_pos = journal_file_pos;
-
-                    let items = std::mem::take(&mut self.items);
-                    let cleared_keyspaces = std::mem::take(&mut self.cleared_keyspaces);
-                    return Some(Ok(Batch {
-                        seqno: self.batch_seqno,
-                        items,
-                        cleared_keyspaces,
-                    }));
-                }
-                Entry::Item {
-                    keyspace_id,
-                    key,
-                    value,
-                    value_type,
-                    compression,
-                } => {
-                    let item = Entry::Item {
-                        keyspace_id,
-                        key: key.clone(),
-                        value: value.clone(),
-                        value_type,
-                        compression,
-                    };
-                    let mut bytes = Vec::with_capacity(100);
-                    fail_iter!(item.encode_into(&mut bytes));
-
-                    self.checksum_builder.update(&bytes);
-
-                    if !self.is_in_batch {
-                        log::debug!("Invalid batch: found end marker without start marker");
-
-                        // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
-
-                        return None;
-                    }
-
-                    if self.batch_counter == 0 {
-                        log::error!("Invalid batch: Expected end marker (too many items in batch)");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
-                    }
-
-                    self.batch_counter -= 1;
-
-                    self.items.push(ReadBatchItem {
-                        keyspace_id,
-                        key,
-                        value,
-                        value_type,
-                    });
-                }
-                Entry::Clear { keyspace_id } => {
-                    let entry = Entry::Clear { keyspace_id };
-                    let mut bytes = Vec::with_capacity(16);
-                    fail_iter!(entry.encode_into(&mut bytes));
-
-                    self.checksum_builder.update(&bytes);
-
-                    if !self.is_in_batch {
-                        log::debug!("Invalid batch: found clear marker without start marker");
-
-                        // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
-
-                        return None;
-                    }
-
-                    if self.batch_counter == 0 {
-                        log::error!("Invalid batch: Expected end marker (too many items in batch)");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
-                    }
-
-                    self.batch_counter -= 1;
-
-                    self.cleared_keyspaces.push(keyspace_id);
                 }
             }
         }

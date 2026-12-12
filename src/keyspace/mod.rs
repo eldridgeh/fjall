@@ -792,14 +792,32 @@ impl Keyspace {
     #[doc(hidden)]
     pub fn rotate_memtable_and_wait(&self) -> crate::Result<()> {
         if self.rotate_memtable()? {
-            self.supervisor.flush_manager.wait_for_empty();
+            let interval = Duration::from_millis(10);
+            let flush_manager = &self.supervisor.flush_manager;
 
-            while self.tree.sealed_memtable_count() > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            self.wait_for_workers(interval, || flush_manager.is_empty())?;
+            self.wait_for_workers(interval, || self.tree.sealed_memtable_count() == 0)?;
 
             // A flush removes the sealed memtable before it frees its write buffer bytes.
-            self.supervisor.flush_manager.wait_for_running();
+            self.wait_for_workers(interval, || !flush_manager.is_running())?;
+        }
+        Ok(())
+    }
+
+    /// Waits until the workers have done something.
+    ///
+    /// Returns an error once the database is poisoned: a worker that fails poisons it and is gone,
+    /// so what it should have done may never happen.
+    fn wait_for_workers(
+        &self,
+        interval: Duration,
+        mut is_done: impl FnMut() -> bool,
+    ) -> crate::Result<()> {
+        while !is_done() {
+            if self.is_poisoned.is_poisoned() {
+                return Err(crate::Error::Poisoned);
+            }
+            std::thread::sleep(interval);
         }
         Ok(())
     }
@@ -918,9 +936,13 @@ impl Keyspace {
         Ok(true)
     }
 
-    fn check_write_halt(&self) {
+    fn check_write_halt(&self) -> crate::Result<()> {
         let mut next_attempt = Instant::now();
-        while self.tree.l0_run_count() >= 30 {
+
+        self.wait_for_workers(Duration::from_millis(10), || {
+            if self.tree.l0_run_count() < 30 {
+                return true;
+            }
             if Instant::now() >= next_attempt {
                 // A worker may finish the last queued pass at the write-halt
                 // threshold without lowering L0. Keep one compaction pending.
@@ -931,13 +953,17 @@ impl Keyspace {
                 }
                 next_attempt = Instant::now() + Duration::from_millis(250);
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            false
+        })
     }
 
-    pub(crate) fn local_backpressure(&self) -> bool {
+    /// Slows or halts a write until the workers catch up with flushes and L0.
+    ///
+    /// Returns whether the write was throttled, or `Error::Poisoned` once a
+    /// failed worker poisoned the database, since nothing would then catch up.
+    pub(crate) fn local_backpressure(&self) -> crate::Result<bool> {
         if self.supervisor.db_config.disable_write_stalls {
-            return false;
+            return Ok(false);
         }
 
         let mut throttled = false;
@@ -946,20 +972,22 @@ impl Keyspace {
 
         if l0_run_count >= 20 {
             perform_write_stall(l0_run_count);
-            self.check_write_halt();
+            self.check_write_halt()?;
             throttled = true;
         }
 
-        while self.tree.sealed_memtable_count() >= 4 {
+        if self.tree.sealed_memtable_count() >= 4 {
             log::debug!(
                 "Halting writes because we have 4+ sealed memtables in {:?} queued up",
                 self.name,
             );
-            std::thread::sleep(Duration::from_millis(100));
+            self.wait_for_workers(Duration::from_millis(100), || {
+                self.tree.sealed_memtable_count() < 4
+            })?;
             throttled = true;
         }
 
-        throttled
+        Ok(throttled)
     }
 
     /// Lets a worker flush the sealed memtables.
@@ -1029,9 +1057,10 @@ impl Keyspace {
         }
     }
 
-    fn maintenance(&self, memtable_size: u64) {
+    fn maintenance(&self, memtable_size: u64) -> crate::Result<()> {
         self.check_memtable_rotate(memtable_size);
-        self.local_backpressure();
+        self.local_backpressure()?;
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -1155,7 +1184,7 @@ impl Keyspace {
         drop(journal_writer);
 
         self.supervisor.write_buffer_size.allocate(item_size);
-        self.maintenance(memtable_size);
+        self.maintenance(memtable_size)?;
 
         Ok(())
     }
@@ -1229,7 +1258,7 @@ impl Keyspace {
         drop(journal_writer);
 
         self.supervisor.write_buffer_size.allocate(item_size);
-        self.maintenance(memtable_size);
+        self.maintenance(memtable_size)?;
 
         Ok(())
     }
@@ -1323,7 +1352,7 @@ impl Keyspace {
         drop(journal_writer);
 
         self.supervisor.write_buffer_size.allocate(item_size);
-        self.maintenance(memtable_size);
+        self.maintenance(memtable_size)?;
 
         Ok(())
     }

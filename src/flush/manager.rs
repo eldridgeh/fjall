@@ -48,17 +48,13 @@ impl FlushManager {
         let _ = self.receiver.drain().count();
     }
 
-    pub fn wait_for_empty(&self) {
-        while !self.receiver.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+    pub fn is_empty(&self) -> bool {
+        self.receiver.is_empty()
     }
 
-    /// Waits until no dequeued flush is still running.
-    pub fn wait_for_running(&self) {
-        while self.running.load(Ordering::SeqCst) > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+    /// Whether a dequeued flush is still running.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst) > 0
     }
 
     pub fn enqueue(&self, task: Arc<Task>) {

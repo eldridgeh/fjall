@@ -43,7 +43,7 @@ pub fn run(
 
     if let Some((tables, blob_files)) = write_tables(&keyspace.tree, &memtables, gc_watermark)
         .inspect_err(|e| {
-            log::error!("Flush error: {e:?}");
+            log::error!("Flush of keyspace {:?} failed: {e:?}", keyspace.name);
         })?
     {
         keyspace
@@ -56,7 +56,7 @@ pub fn run(
                 gc_watermark,
             )
             .inspect_err(|e| {
-                log::error!("Flush error: {e:?}");
+                log::error!("Flush of keyspace {:?} failed: {e:?}", keyspace.name);
             })?;
     }
 

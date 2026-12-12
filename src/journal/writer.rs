@@ -29,8 +29,10 @@ pub struct Writer {
     buf: Vec<u8>,
     is_buffer_dirty: bool,
 
-    /// Where the next batch starts, once it is known: a reopened journal may still be cut off
-    /// before its first write
+    /// Where the next batch starts
+    ///
+    /// Not known in a journal that was opened again, until recovery has read it to its end.
+    /// Nothing can be written before that.
     position: Option<u64>,
 
     /// How much of the journal is known to be synced
@@ -38,9 +40,6 @@ pub struct Writer {
 
     /// Goes into every guard, see [`Guard`]
     key: u64,
-
-    /// Whether there is a synced mark with the key before what is written next
-    is_key_current: bool,
 
     /// Whether a batch was written since the last sync mark
     is_sync_unmarked: bool,
@@ -224,7 +223,6 @@ impl Writer {
             position: Some(0),
             synced: 0,
             key: new_key()?,
-            is_key_current: false,
             is_sync_unmarked: false,
             is_broken: false,
             #[cfg(test)]
@@ -234,7 +232,7 @@ impl Writer {
         };
 
         // NOTE: This also syncs the file, with its size
-        writer.write_key()?;
+        writer.write_proof()?;
 
         Ok(writer)
     }
@@ -261,7 +259,6 @@ impl Writer {
             position: None,
             synced: 0,
             key: new_key()?,
-            is_key_current: false,
             is_sync_unmarked: false,
             is_broken: false,
             #[cfg(test)]
@@ -280,18 +277,20 @@ impl Writer {
         if let Some(key) = key {
             self.key = key;
         }
-        self.is_key_current = ends_in_proof;
+
+        // It is opened for appending, so what is written goes to its end
+        let len = self.len()?;
+        self.position = Some(len);
+        self.synced = len;
 
         if !ends_in_proof {
-            self.write_key()?;
+            self.write_proof()?;
         }
         Ok(())
     }
 
-    /// Writes a mark that has the key, and syncs it.
-    fn write_key(&mut self) -> crate::Result<()> {
-        self.is_key_current = true;
-
+    /// Writes a mark that has the key, and proves that all before it is synced, and syncs it.
+    fn write_proof(&mut self) -> crate::Result<()> {
         self.write_sync_mark()
             .and_then(|()| Ok(self.flush()?))
             .and_then(|()| Ok(self.file.get_ref().sync_all()?))
@@ -303,7 +302,6 @@ impl Writer {
                 );
             })?;
 
-        self.is_buffer_dirty = false;
         self.synced = self.position.unwrap_or_default();
 
         Ok(())
@@ -320,7 +318,6 @@ impl Writer {
 
         if self.is_buffer_dirty {
             self.flush()?;
-            self.is_buffer_dirty = false;
         }
 
         #[cfg(test)]
@@ -375,12 +372,15 @@ impl Writer {
                 "Failed to flush journal IO buffers at {}: {e:?}",
                 self.path.display(),
             );
-        })
+        })?;
+        self.is_buffer_dirty = false;
+        Ok(())
     }
 
     /// Writes out `buf`, and clears it.
     fn write_buf(&mut self) -> std::io::Result<usize> {
         let len = self.buf.len();
+        self.is_buffer_dirty = true;
 
         #[cfg(test)]
         if self.fault == Some(Fault::Write) {
@@ -412,10 +412,6 @@ impl Writer {
     ) -> crate::Result<usize> {
         self.check_usable()?;
 
-        if !self.is_key_current {
-            self.write_key()?;
-        }
-
         let item_count = u32::try_from(item_count)
             .ok()
             .and_then(|count| count.checked_add(1))
@@ -426,15 +422,12 @@ impl Writer {
                 )
             })?;
 
-        let position = if let Some(position) = self.position {
-            position
-        } else {
-            // Recovery synced the journal and cut off what came after its last batch. It is
-            // opened for appending, so the batch goes to its end.
-            let len = self.len()?;
-            self.position = Some(len);
-            self.synced = len;
-            len
+        let Some(position) = self.position else {
+            log::error!(
+                "Journal file at {} cannot be written to before it was read",
+                self.path.display(),
+            );
+            return Err(crate::Error::Unrecoverable);
         };
 
         self.buf.clear();
@@ -484,7 +477,6 @@ impl Writer {
         self.fail_at(Fault::SyncMark)?;
         self.write_end(&hasher)?;
 
-        self.is_buffer_dirty = true;
         self.is_sync_unmarked = false;
 
         Ok(())
@@ -506,11 +498,9 @@ impl Writer {
         value_type: ValueType,
         seqno: u64,
     ) -> crate::Result<usize> {
-        self.is_buffer_dirty = true;
-        self.is_sync_unmarked = true;
-
         let mut hasher = Xxh3::default();
         let mut byte_count = self.write_start(1, seqno, &mut hasher)?;
+        self.is_sync_unmarked = true;
 
         let compression = self.compression_for(value);
         serialize_marker_item(
@@ -532,11 +522,9 @@ impl Writer {
         keyspace_id: InternalKeyspaceId,
         seqno: SeqNo,
     ) -> crate::Result<usize> {
-        self.is_buffer_dirty = true;
-        self.is_sync_unmarked = true;
-
         let mut hasher = Xxh3::default();
         let mut byte_count = self.write_start(1, seqno, &mut hasher)?;
+        self.is_sync_unmarked = true;
 
         Entry::Clear { keyspace_id }.encode_into(&mut self.buf)?;
         byte_count += self.write_entry(&mut hasher)?;
@@ -555,11 +543,9 @@ impl Writer {
             return Ok(0);
         }
 
-        self.is_buffer_dirty = true;
-        self.is_sync_unmarked = true;
-
         let mut hasher = Xxh3::default();
         let mut byte_count = self.write_start(batch_size, seqno, &mut hasher)?;
+        self.is_sync_unmarked = true;
 
         for item in items {
             debug_assert!(self.buf.is_empty());

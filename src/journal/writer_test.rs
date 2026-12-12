@@ -119,6 +119,45 @@ fn failed_rotation_is_final() -> crate::Result<()> {
     Ok(())
 }
 
+/// What recovery has not read yet can still be cut off, and it may not have the key of the
+/// journal, so nothing can be written before that. What is written after it reaches the file.
+#[test]
+fn reopened_journal_is_written_after_it_was_read() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("0.jnl");
+    let mut writer = Writer::create_new(&path)?;
+    write(&mut writer, 100)?;
+    writer.persist(PersistMode::SyncAll)?;
+    drop(writer);
+
+    let mut writer = Writer::from_file(&path)?;
+    let before = std::fs::read(&path)?;
+    assert!(matches!(write(&mut writer, 101), Err(Error::Unrecoverable),));
+    assert!(matches!(
+        writer.write_clear(1, 101),
+        Err(Error::Unrecoverable),
+    ));
+    writer.persist(PersistMode::SyncAll)?;
+    assert!(before == std::fs::read(&path)?);
+
+    let mut reader = JournalBatchReader::new(JournalReader::new(&path)?, JournalState::Active);
+    assert_eq!(1, reader.by_ref().count());
+    writer.resume(reader.key(), reader.ends_in_proof())?;
+
+    for seqno in 101..104 {
+        let end = std::fs::metadata(&path)?.len() + write(&mut writer, seqno)? as u64;
+        writer.persist(PersistMode::Buffer)?;
+        assert_eq!(end, std::fs::metadata(&path)?.len());
+        assert_eq!(end, writer.pos()?);
+
+        writer.persist(PersistMode::SyncAll)?;
+        assert!(end < std::fs::metadata(&path)?.len(), "should write a mark");
+    }
+    drop(writer);
+    assert_eq!(vec![100, 101, 102, 103], read(&path, JournalState::Active)?);
+    Ok(())
+}
+
 /// The database stops taking writes, and opens again with everything that was reported as synced.
 #[test]
 fn database_after_failed_writes() -> crate::Result<()> {

@@ -103,6 +103,14 @@ jobs:
           RUST_LOG: trace
       - name: Run tests
         run: cargo nextest run --features lz4 --no-fail-fast
+      - name: Measure (temporary)
+        if: always()
+        shell: bash
+        run: |
+          cargo nextest run --features lz4 --no-fail-fast --run-ignored ignored-only --test-threads 1 --success-output final -E 'binary(measure_files)'
+          cargo nextest run --features lz4 --no-fail-fast --success-output final -E 'test(part_) | test(open_with_work) | test(journal_start_marker) | test(journal_torn) | test(journal_damage) | test(seqno_test)'
+        env:
+          RUST_LOG: "off"
       - name: Run doc tests
         run: cargo test --doc
   codecov:

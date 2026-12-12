@@ -6,3 +6,14 @@ slow-timeout = { period = "5s", terminate-after = 3 }
 [[profile.default.overrides]]
 filter = 'test(=meta_keyspace::tests::meta_keyspace_gc_after_keyspace_churn)'
 slow-timeout = { period = "30s", terminate-after = 6 }
+
+# Temporary, until they are measured there: they did not finish within 15 s on Windows
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = """
+test(part_) | test(=worker_queue_test::open_with_work_for_many_keyspaces)
+| test(journal_start_marker_is_checked) | test(=journal_torn_last_batch_is_discarded)
+| test(=journal_damage_before_intact_batch_is_refused)
+| test(=journal::tail_test::damaged_length_before_unfinished_mark)
+"""
+slow-timeout = { period = "30s", terminate-after = 6 }

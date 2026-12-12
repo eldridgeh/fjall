@@ -87,7 +87,14 @@ pub fn folder_synced(path: &Path) {
     });
 }
 
-fn names(folder: &Path) -> BTreeSet<OsString> {
+/// The names that a folder had when it was last synced
+pub fn synced_names(folder: &Path) -> Option<BTreeSet<OsString>> {
+    let mut names = None;
+    with(|disk| names = disk.folders.get(folder).cloned());
+    names
+}
+
+pub fn names(folder: &Path) -> BTreeSet<OsString> {
     std::fs::read_dir(folder)
         .expect("should list folder")
         .map(|dirent| dirent.expect("should list folder").file_name())

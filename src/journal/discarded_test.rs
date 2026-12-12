@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     step::{Step, STOP_AT},
-    Error,
+    test_disk, Error,
 };
 use lsm_tree::ValueType;
 use std::path::{Path, PathBuf};
@@ -218,12 +218,40 @@ fn old_copy_cannot_be_removed() -> crate::Result<()> {
         assert_eq!(MAX_LEFTOVER_COPIES, std::fs::read_dir(&copies)?.count());
     }
 
-    // Once they can be removed, all that are too many are
+    // Once they can be removed, the next open does that by itself
     for number in 1..=MAX_COPIES {
-        std::fs::remove_dir_all(copies.join(format!("{number}-0-1.tail")))?;
+        let stuck = copies.join(format!("{number}-0-1.tail"));
+        std::fs::remove_dir_all(&stuck)?;
+        std::fs::write(&stuck, b"old")?;
     }
+    assert_eq!(MAX_LEFTOVER_COPIES, std::fs::read_dir(&copies)?.count());
     assert_eq!(vec![100], recover(&path)?);
     assert_eq!(MAX_COPIES, std::fs::read_dir(&copies)?.count());
+    assert!(std::fs::read_dir(&copies)?.all(|copy| {
+        std::fs::read(copy.expect("should list folder").path()).expect("should read") != b"old"
+    }));
+    Ok(())
+}
+
+/// The names of old copies are gone for good once the database is open.
+#[test]
+fn removed_copies_stay_removed() -> crate::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let copies = folder.path().join(FOLDER);
+    test_disk::start();
+
+    for id in 0..MAX_COPIES + 3 {
+        let path = folder.path().join(format!("{id}.jnl"));
+        torn_journal(&path, 1 + id as u8)?;
+        assert_eq!(vec![100], recover(&path)?);
+
+        // What a power loss leaves are the names from the last sync
+        assert_eq!(
+            test_disk::names(&copies),
+            test_disk::synced_names(&copies).expect("should be synced"),
+        );
+        assert!(test_disk::names(&copies).len() <= MAX_COPIES);
+    }
     Ok(())
 }
 

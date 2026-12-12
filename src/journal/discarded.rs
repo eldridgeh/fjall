@@ -56,6 +56,10 @@ pub fn keep(journal: &Path, position: u64, bytes: &[u8]) -> Result<PathBuf> {
 
     let mut copies = list(&folder)?;
 
+    // Copies that could not be removed before, or that a power loss brought back. If there are still
+    // too many after this, no other one is made.
+    remove_surplus(&folder, &mut copies)?;
+
     let path = match copies.last() {
         Some(newest)
             if newest.path.to_string_lossy().ends_with(&suffix) && holds(&newest.path, bytes)? =>
@@ -95,20 +99,50 @@ pub fn keep(journal: &Path, position: u64, bytes: &[u8]) -> Result<PathBuf> {
     fsync_directory(&folder)?;
     step(Step::CopyDurable)?;
 
-    // Only now, so that there are never fewer copies than before. What has to be kept is kept, so
-    // this does not have to succeed. The next copy tries it again.
-    let excess = copies.len().saturating_sub(MAX_COPIES);
-    for copy in copies.iter().take(excess) {
+    // Only now, so that there are never fewer copies than before
+    remove_surplus(&folder, &mut copies)?;
+
+    Ok(path)
+}
+
+/// Removes the oldest copies if there are too many.
+///
+/// What has to be kept is kept, so a copy that cannot be removed is only logged. The next copy
+/// tries it again.
+fn remove_surplus(folder: &Path, copies: &mut Vec<Copy>) -> Result<()> {
+    let mut surplus = copies.len().saturating_sub(MAX_COPIES);
+    if surplus == 0 {
+        return Ok(());
+    }
+
+    let mut kept = vec![];
+    for copy in copies.drain(..) {
+        if surplus == 0 {
+            kept.push(copy);
+            continue;
+        }
+        surplus -= 1;
+
         if let Err(e) = std::fs::remove_file(&copy.path) {
             log::error!(
                 "Failed to remove {}, an old copy of discarded journal bytes: {e:?}",
                 copy.path.display(),
             );
+            kept.push(copy);
         }
         step(Step::OldCopyRemoved)?;
     }
+    *copies = kept;
 
-    Ok(path)
+    // A power loss would bring them back otherwise
+    if let Err(e) = fsync_directory(folder) {
+        log::error!(
+            "Failed to sync {} after old copies of discarded journal bytes were removed: {e:?}",
+            folder.display(),
+        );
+    }
+
+    Ok(())
 }
 
 /// Whether the file at `path` holds `bytes`, without reading it as a whole.

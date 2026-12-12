@@ -105,6 +105,21 @@ jobs:
         run: cargo nextest run --features lz4 --no-fail-fast
       - name: Run doc tests
         run: cargo test --doc
+  compare:
+    # Temporary: what the marks, the guards and the lock of a deletion cost
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 variants.py && cargo build --release
+        working-directory: compare
+      - run: ./target/release/compare
+        working-directory: compare
   codecov:
     # This uploads to another service
     if: github.ref_name != 'uncannydb-release-blockers'

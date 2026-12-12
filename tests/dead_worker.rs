@@ -1,14 +1,11 @@
 // A worker that fails a flush or compaction poisons the database and exits.
 // Writers waiting on that worker, and the close, must then return instead of
-// waiting forever. The failure is forced by making the keyspace's table folder
-// read-only, so these tests only run on Unix and skip themselves as root.
-#![cfg(unix)]
+// waiting forever. The failure is forced by taking the names of the next
+// tables, which fails the same way on every system, and for every user.
 
 use fjall::{AbstractTree, Database, KeyspaceCreateOptions};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -16,49 +13,29 @@ use std::{
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
-/// Makes a folder read-only, so the next table written into it fails, and
-/// restores it on drop so the temporary directory can be removed.
-struct ReadOnly(PathBuf);
-
-impl ReadOnly {
-    fn set(dir: &Path) -> std::io::Result<Self> {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
-        Ok(Self(dir.to_path_buf()))
+/// Puts folders where the next tables would be written, so that no flush and no
+/// compaction can write one.
+fn block_tables(ks: &fjall::Keyspace) -> std::io::Result<()> {
+    let folder = ks.path().join("tables");
+    let mut next = 0;
+    for dirent in fs::read_dir(&folder)? {
+        let name = dirent?.file_name();
+        let id = name.to_str().and_then(|name| name.parse::<u64>().ok());
+        next = next.max(id.expect("tables should have numbers") + 1);
     }
-}
-
-impl Drop for ReadOnly {
-    fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    for id in next..next + 100 {
+        fs::create_dir(folder.join(id.to_string()))?;
     }
-}
-
-/// `false` where a read-only folder still accepts new files (running as root).
-fn permissions_apply() -> std::io::Result<bool> {
-    let dir = tempfile::tempdir()?;
-    let _guard = ReadOnly::set(dir.path())?;
-    Ok(fs::File::create(dir.path().join("probe")).is_err())
-}
-
-fn tables_folder(ks: &fjall::Keyspace) -> PathBuf {
-    let path = ks.path().join("tables");
-    assert!(path.is_dir(), "no table folder at {}", path.display());
-    path
+    Ok(())
 }
 
 /// Writers waiting for sealed memtables to flush return `Poisoned` once the
 /// only worker dies of a failed flush.
 #[test_log::test]
 fn writers_in_backpressure_return_when_the_flush_fails() -> fjall::Result<()> {
-    if !permissions_apply()? {
-        eprintln!("skipped: read-only folders are writable for this user");
-        return Ok(());
-    }
-
     let dir = tempfile::tempdir()?;
     let db = Database::builder(&dir).worker_threads(1).open()?;
     let ks = db.keyspace("items", KeyspaceCreateOptions::default)?;
-    let tables = tables_folder(&ks);
 
     // Holding the flush lock keeps the worker from flushing, so the sealed
     // memtables pile up to the backpressure threshold.
@@ -85,7 +62,7 @@ fn writers_in_backpressure_return_when_the_flush_fails() -> fjall::Result<()> {
         "writers should wait in backpressure while the flush is held",
     );
 
-    let read_only = ReadOnly::set(&tables)?;
+    block_tables(&ks)?;
     drop(flush_lock);
 
     for _ in 0..2 {
@@ -98,7 +75,6 @@ fn writers_in_backpressure_return_when_the_flush_fails() -> fjall::Result<()> {
         );
     }
 
-    drop(read_only);
     Ok(())
 }
 
@@ -106,15 +82,9 @@ fn writers_in_backpressure_return_when_the_flush_fails() -> fjall::Result<()> {
 /// it requests fails and kills the worker.
 #[test_log::test]
 fn writer_at_the_write_halt_returns_when_the_compaction_fails() -> fjall::Result<()> {
-    if !permissions_apply()? {
-        eprintln!("skipped: read-only folders are writable for this user");
-        return Ok(());
-    }
-
     let dir = tempfile::tempdir()?;
     let db = Database::builder(&dir).worker_threads(1).open()?;
     let ks = db.keyspace("items", KeyspaceCreateOptions::default)?;
-    let tables = tables_folder(&ks);
 
     for i in 0..30u32 {
         // Keys at both ends make every table overlap, so each flush is its own run.
@@ -124,7 +94,7 @@ fn writer_at_the_write_halt_returns_when_the_compaction_fails() -> fjall::Result
     }
     assert_eq!(30, ks.tree.l0_run_count());
 
-    let read_only = ReadOnly::set(&tables)?;
+    block_tables(&ks)?;
 
     let (tx, rx) = mpsc::channel();
     let writer = ks.clone();
@@ -138,25 +108,19 @@ fn writer_at_the_write_halt_returns_when_the_compaction_fails() -> fjall::Result
         "the write returned {result:?}",
     );
 
-    drop(read_only);
     Ok(())
 }
 
 /// Waiting for a flush returns `Poisoned` once it failed, and does not wait at all after that.
 #[test_log::test]
 fn waiting_for_a_flush_returns_when_it_fails() -> fjall::Result<()> {
-    if !permissions_apply()? {
-        eprintln!("skipped: read-only folders are writable for this user");
-        return Ok(());
-    }
-
     let dir = tempfile::tempdir()?;
     let db = Database::builder(&dir).worker_threads(1).open()?;
     let ks = db.keyspace("items", KeyspaceCreateOptions::default)?;
     let other = db.keyspace("other", KeyspaceCreateOptions::default)?;
     ks.insert("a", "a")?;
     other.insert("a", "a")?;
-    let read_only = ReadOnly::set(&tables_folder(&ks))?;
+    block_tables(&ks)?;
 
     for ks in [&ks, &other] {
         let (tx, rx) = mpsc::channel();
@@ -176,22 +140,16 @@ fn waiting_for_a_flush_returns_when_it_fails() -> fjall::Result<()> {
     assert!(ks.contains_key("a")?);
     assert!(other.contains_key("a")?);
 
-    drop(read_only);
     Ok(())
 }
 
 /// Closing the database returns after its only worker died of a failed flush.
 #[test_log::test]
 fn close_returns_after_the_worker_died() -> fjall::Result<()> {
-    if !permissions_apply()? {
-        eprintln!("skipped: read-only folders are writable for this user");
-        return Ok(());
-    }
-
     let dir = tempfile::tempdir()?;
     let db = Database::builder(&dir).worker_threads(1).open()?;
     let ks = db.keyspace("items", KeyspaceCreateOptions::default)?;
-    let read_only = ReadOnly::set(&tables_folder(&ks))?;
+    block_tables(&ks)?;
 
     ks.insert("a", "a")?;
     assert!(ks.rotate_memtable()?);
@@ -219,6 +177,5 @@ fn close_returns_after_the_worker_died() -> fjall::Result<()> {
     rx.recv_timeout(DEADLINE)
         .expect("closing the database still waits after the worker died");
 
-    drop(read_only);
     Ok(())
 }

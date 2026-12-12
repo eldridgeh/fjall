@@ -97,6 +97,83 @@ fn failed_sync_mark_does_not_fail_the_sync() -> crate::Result<()> {
     Ok(())
 }
 
+/// How many marks and batches start in `bytes`: what the item of every guard starts with, from the
+/// length of its key on.
+fn guards(bytes: &[u8]) -> usize {
+    let start = b"\x05\x00\x24\x00\x00\x00\x24\x00\x00\x00batch";
+    bytes.windows(start.len()).filter(|x| x == start).count()
+}
+
+/// A large batch is written in parts, so some of it can be in the journal when a later part fails.
+/// None of it is there after the database is opened again.
+#[test]
+fn failed_write_of_a_later_part_is_final() -> crate::Result<()> {
+    const ITEMS: usize = 40;
+
+    // A part is written out as soon as it has 8 KiB, so each one has 8 items of 1,000 bytes, and the
+    // end marker is written alone
+    for parts_before in 1..=ITEMS / 8 {
+        let what = format!("{parts_before} parts before");
+        let folder = tempfile::tempdir()?;
+
+        {
+            let db = crate::Database::builder(&folder)
+                .worker_threads_unchecked(0)
+                .open()?;
+            let a = db.keyspace("a", Default::default)?;
+            let b = db.keyspace("b", Default::default)?;
+            a.insert("before", "ok")?;
+            b.insert("before", "ok")?;
+            db.persist(PersistMode::SyncAll)?;
+
+            let (path, start) = {
+                let mut writer = db.supervisor.journal.get_writer()?;
+                writer.fault = Some(Fault::LaterWrite(parts_before));
+                (writer.path.clone(), writer.pos()?)
+            };
+            let mut batch = db.batch().durability(Some(PersistMode::SyncAll));
+            for i in 0..ITEMS {
+                let keyspace = if i % 2 == 0 { &a } else { &b };
+                batch.insert(keyspace, format!("during {i}"), [7; 1_000]);
+            }
+            assert!(matches!(batch.commit(), Err(Error::Io(_))), "{what}");
+
+            let end = {
+                let mut writer = db.supervisor.journal.get_writer()?;
+                assert_eq!(None, writer.fault, "{what}: should have failed there");
+                assert_stays_broken(&mut writer);
+                writer.pos()?
+            };
+            assert!(start + parts_before as u64 * 8 * 1_024 < end, "{what}");
+
+            for keyspace in [&a, &b] {
+                assert!(keyspace.insert("after", "ok").is_err(), "{what}");
+                assert_eq!(1, keyspace.len()?, "{what}");
+            }
+            assert!(db.persist(PersistMode::SyncAll).is_err(), "{what}");
+
+            // The batch has the only guard, so there is no mark after it
+            drop((a, b, db));
+            let journal = std::fs::read(path)?;
+            assert_eq!(1, guards(&journal[start as usize..]), "{what}");
+            assert_eq!(0, guards(&journal[end as usize..]), "{what}");
+        }
+
+        for _ in 0..2 {
+            let db = crate::Database::builder(&folder).open()?;
+            for name in ["a", "b"] {
+                let keyspace = db.keyspace(name, Default::default)?;
+                assert!(keyspace.contains_key("before")?, "{what}");
+                assert!(!keyspace.contains_key("after")?, "{what}");
+                assert_eq!(0, keyspace.prefix("during").count(), "{what}");
+                keyspace.insert("reopened", "ok")?;
+            }
+            db.persist(PersistMode::SyncAll)?;
+        }
+    }
+    Ok(())
+}
+
 /// Once the next journal may exist, this one counts as sealed, so it is not written to again.
 #[test]
 fn failed_rotation_is_final() -> crate::Result<()> {

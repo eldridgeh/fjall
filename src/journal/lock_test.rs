@@ -6,7 +6,9 @@ use super::{
 };
 use crate::{
     step::{Step, LOOK_AT},
-    test_disk, Database, Error, Keyspace, KeyspaceCreateOptions,
+    test_disk,
+    test_parts::{in_parts, Part},
+    Database, Error, Keyspace, KeyspaceCreateOptions,
 };
 use lsm_tree::ValueType;
 use std::{
@@ -61,6 +63,49 @@ fn who_waits_is_next_after_a_sync() -> crate::Result<()> {
         drop(writer);
         panic!("still waits after {SYNCS} syncs");
     })
+}
+
+/// The lock is handed over after a sync, whether it succeeds or not, and after nothing else.
+#[test]
+fn lock_is_handed_over_after_a_sync_only() -> crate::Result<()> {
+    type Use = fn(&mut Writer) -> crate::Result<()>;
+    let write: Use = |writer| {
+        writer.write_raw(1, b"key", b"value", ValueType::Value, 0)?;
+        Ok(())
+    };
+    let uses: [(&str, usize, Use); 9] = [
+        ("nothing", 0, |_| Ok(())),
+        ("write", 0, write),
+        ("clear", 0, |writer| writer.write_clear(1, 0).map(drop)),
+        ("flush", 0, |writer| writer.persist(PersistMode::Buffer)),
+        ("sync", 1, |writer| writer.persist(PersistMode::SyncAll)),
+        ("write after a sync", 0, write),
+        ("sync of the data", 1, |writer| {
+            writer.persist(PersistMode::SyncData)
+        }),
+        ("rotation", 1, |writer| writer.rotate().map(drop)),
+        ("failed sync", 1, |writer| {
+            writer.fault = Some(Fault::Sync);
+            assert!(writer.persist(PersistMode::SyncAll).is_err());
+            Ok(())
+        }),
+    ];
+
+    let folder = tempfile::tempdir()?;
+    test_disk::start();
+    let lock = WriterLock::new(Writer::create_new(folder.path().join("0.jnl"))?);
+
+    // A new journal is synced
+    drop(lock.lock()?);
+    assert_eq!(1, lock.handed_over.load(Ordering::Acquire));
+
+    for (what, expected, use_it) in uses {
+        let before = lock.handed_over.load(Ordering::Acquire);
+        use_it(&mut *lock.lock()?)?;
+        let after = lock.handed_over.load(Ordering::Acquire);
+        assert_eq!(expected, after - before, "{what}");
+    }
+    Ok(())
 }
 
 /// A keyspace is deleted while another thread writes and syncs without a pause.
@@ -148,8 +193,7 @@ fn assert_poisoned(what: &str, db: &Database, keyspace: &Keyspace) {
 }
 
 /// Everything that holds the journal while it writes or syncs panics in between.
-#[test]
-fn nobody_uses_the_journal_after_a_panic() -> crate::Result<()> {
+fn assert_nobody_uses_the_journal(mut part: Part) -> crate::Result<()> {
     type Holder = fn(&Database, &Keyspace, &Keyspace) -> crate::Result<()>;
     let holders: [(&str, Holder); 10] = [
         ("insert", |_, a, _| a.insert("during", "value")),
@@ -178,6 +222,10 @@ fn nobody_uses_the_journal_after_a_panic() -> crate::Result<()> {
     ];
 
     for (what, holder) in holders {
+        if !part.has_next() {
+            continue;
+        }
+
         let folder = tempfile::tempdir()?;
         {
             let (db, a, b) = open(&folder)?;
@@ -202,6 +250,12 @@ fn nobody_uses_the_journal_after_a_panic() -> crate::Result<()> {
     }
     Ok(())
 }
+
+in_parts!(
+    nobody_uses_the_journal_after_a_panic,
+    assert_nobody_uses_the_journal,
+    4
+);
 
 /// The same for a worker, which syncs the journal before a flush.
 #[test]

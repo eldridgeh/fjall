@@ -24,6 +24,12 @@ pub struct WriterLock {
     ///
     /// The lock of the standard library does this by itself.
     is_poisoned: AtomicBool,
+
+    /// How often the lock was handed over after a sync
+    ///
+    /// `parking_lot` does it by itself after a while, so a test cannot tell from who gets the lock.
+    #[cfg(test)]
+    pub(crate) handed_over: std::sync::atomic::AtomicUsize,
 }
 
 impl WriterLock {
@@ -31,6 +37,8 @@ impl WriterLock {
         Self {
             writer: Mutex::new(writer),
             is_poisoned: AtomicBool::new(false),
+            #[cfg(test)]
+            handed_over: std::sync::atomic::AtomicUsize::default(),
         }
     }
 
@@ -93,6 +101,9 @@ impl Drop for WriterGuard<'_> {
 
         if let Some(mut writer) = self.writer.take() {
             if writer.take_has_synced() {
+                #[cfg(test)]
+                self.lock.handed_over.fetch_add(1, Ordering::AcqRel);
+
                 MutexGuard::unlock_fair(writer);
             }
         }

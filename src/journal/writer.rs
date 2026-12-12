@@ -88,6 +88,10 @@ fn new_key() -> std::io::Result<u64> {
 pub enum Fault {
     /// A write stops halfway
     Write,
+    /// That many writes succeed, and the next one stops halfway
+    ///
+    /// Large batches are written in parts.
+    LaterWrite(usize),
     Sync,
     /// A sync mark is written halfway
     SyncMark,
@@ -445,6 +449,14 @@ impl Writer {
 
         #[cfg(test)]
         self.panic_at_fault();
+
+        #[cfg(test)]
+        if let Some(Fault::LaterWrite(writes)) = self.fault {
+            self.fault = Some(match writes {
+                0 => Fault::Write,
+                _ => Fault::LaterWrite(writes - 1),
+            });
+        }
 
         #[cfg(test)]
         if self.fault == Some(Fault::Write) {
